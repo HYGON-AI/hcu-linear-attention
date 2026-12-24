@@ -1,0 +1,4 @@
+*.bin binary
+*.tar binary
+*.tar.gz binary
+*.perf binary

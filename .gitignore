@@ -1,0 +1,15 @@
+.local/
+build/
+build_*/
+__pycache__/
+*.pyc
+*.o
+*.a
+*.so
+*.asm
+*.co
+*.fatbin
+.DS_Store
+dist/
+*.egg-info/
+*.whl
