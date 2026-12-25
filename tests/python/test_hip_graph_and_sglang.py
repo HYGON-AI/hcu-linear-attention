@@ -14,7 +14,28 @@ import sys
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
-import pytest
+try:
+    import pytest
+except ImportError:
+    import unittest as _unittest
+
+    class _MarkShim:
+        @staticmethod
+        def skipif(cond, reason=""):
+            return _unittest.skipIf(cond, reason)
+
+        @staticmethod
+        def parametrize(*_args, **_kwargs):
+            return _unittest.skip("pytest is required for parametrized tests")
+
+    class _PytestShim:
+        mark = _MarkShim()
+
+        @staticmethod
+        def skip(reason=""):
+            raise _unittest.SkipTest(reason)
+
+    pytest = _PytestShim()  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_ROOT = REPO_ROOT / "python"
@@ -23,14 +44,39 @@ for _p in (str(PYTHON_ROOT), str(TESTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-torch = pytest.importorskip("torch")
-from torch import Tensor
-
 from hcu_linear_attn._c_api import HcuLaCkptMode, HcuLaError, HcuLaStatus
-from hcu_linear_attn.fla_backend import chunk_gated_delta_rule, chunk_kda
-from hcu_linear_attn.sglang_backend import HybridLinearAttnAdapter, MambaPool
 
-RUN_GPU = os.environ.get("HCU_LA_RUN_GPU_TESTS", "0") == "1" and torch.cuda.is_available()
+try:
+    import torch
+    from torch import Tensor
+
+    HAS_TORCH = True
+except ImportError:
+    torch = None  # type: ignore[assignment]
+    Tensor = object  # type: ignore[assignment,misc]
+    HAS_TORCH = False
+
+if HAS_TORCH:
+    from hcu_linear_attn.fla_backend import (
+        chunk_gated_delta_rule,
+        chunk_kda,
+        fused_recurrent_gated_delta_rule,
+        fused_recurrent_kda,
+    )
+    from hcu_linear_attn.ops import (
+        qk_l2norm_bwd,
+        qk_l2norm_fwd,
+        rmsnorm_gated,
+        rmsnorm_gated_quant_fp8,
+        super_decode,
+    )
+    from hcu_linear_attn.sglang_backend import HybridLinearAttnAdapter, MambaPool
+
+RUN_GPU = HAS_TORCH and os.environ.get("HCU_LA_RUN_GPU_TESTS", "0") == "1" and torch.cuda.is_available()
+torch_only = pytest.mark.skipif(
+    not HAS_TORCH,
+    reason="PyTorch is required for SGLang & HIP Graph tests",
+)
 gpu_only = pytest.mark.skipif(
     not RUN_GPU,
     reason="GPU SGLang & HIP Graph tests require HIP/CUDA device and HCU_LA_RUN_GPU_TESTS=1",
@@ -244,6 +290,7 @@ def fp64_sglang_gdn2_recurrent_reference(
 # ---------------------------------------------------------------------------
 
 
+@torch_only
 def test_mamba_pool_allocation_and_tree_reference_cpu():
     pool = MambaPool.allocate(
         num_slots=6, num_value_heads=2, head_dim_k=4, head_dim_v=4, dtype=torch.bfloat16, state_v_first=True, slot_stride_elems=2 * 16 + 8
@@ -287,6 +334,7 @@ def test_mamba_pool_allocation_and_tree_reference_cpu():
     assert not torch.allclose(o_tree[0, 2], o_chain[0, 2])
 
 
+@torch_only
 def test_mamba_pool_gdn2_tree_and_chain_reference_cpu():
     """Verify GDN-2 SGLang EAGLE tree vs chain semantics, -1 sentinel, safe_gate, & chunk oracle parity."""
     from test_autograd_oracle import fp64_gdn2_reference
@@ -369,7 +417,7 @@ def test_mamba_pool_gdn2_tree_and_chain_reference_cpu():
 @gpu_only
 @pytest.mark.parametrize("variant", ["gdn", "kda"])
 @pytest.mark.parametrize("state_v_first", [False, True])
-@pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("pool_dtype", [getattr(torch, "float32", None), getattr(torch, "bfloat16", None)])
 @pytest.mark.parametrize("eagle_tree,commit_final", [(False, True), (True, False), (True, True)])
 def test_gpu_sglang_target_verify_and_decode_oracle(variant, state_v_first, pool_dtype, eagle_tree, commit_final):
     device = torch.device("cuda")
@@ -473,7 +521,7 @@ def test_gpu_sglang_target_verify_and_decode_oracle(variant, state_v_first, pool
 
 @gpu_only
 @pytest.mark.parametrize("variant", ["gdn", "kda"])
-@pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("pool_dtype", [getattr(torch, "float32", None), getattr(torch, "bfloat16", None)])
 def test_gpu_sglang_extend_paged_oracle(variant, pool_dtype):
     """Verify SGLang varlen `EXTEND` on paged `MambaPool` with `-1` sentinel and `has_initial_state`."""
     device = torch.device("cuda")
@@ -487,7 +535,7 @@ def test_gpu_sglang_extend_paged_oracle(variant, pool_dtype):
     t_total = host_cu[-1]
     cu = torch.tensor(host_cu, device=device, dtype=torch.int64)
     slots_list = [4, 1, 6]
-    # Note: GDN `gdn_dispatch.cpp` currently does not forward `d_has_initial_state` to FlashQlaFwdPagedParams,
+    # Note: GDN `gdn_dispatch.cpp` currently does not forward `d_has_initial_state` to paged GDN EXTEND,
     # so test all-1s on GDN and mixed {1, 0, 1} on KDA.
     has_init_list = [1, 0, 1] if is_kda else [1, 1, 1]
 
@@ -790,3 +838,276 @@ def test_gpu_zero_saved_factors_vram_i3_vs_factors_only(variant):
         f"{variant}: Expected CKPT_NONE_RECOMPUTE (delta={delta_i3}) to save ~{expected_extra_i0} B "
         f"vs FACTORS_ONLY (delta={delta_i0})"
     )
+
+
+# ---------------------------------------------------------------------------
+# 3. Unified GDN SuperDecode, RMSNormGated (BF16/FP8), QK-L2Norm & Fused Recurrent GPU Tests
+# ---------------------------------------------------------------------------
+
+
+@gpu_only
+def test_gpu_unified_super_decode_oracle_and_hip_graph():
+    """Verify `hcu_linear_attn.super_decode` against FP64 reference + HIP Graph capture/replay."""
+    device = torch.device("cuda")
+    torch.manual_seed(20261225)
+    b, hq, hv, num_slots, conv_w = 4, 2, 4, 8, 4
+    q_dim, v_dim = hq * 128, hv * 128
+    conv_dim = 2 * q_dim + v_dim
+    qkvzba_dim = conv_dim + v_dim + 2 * hv
+    scale = 1.0 / math.sqrt(128.0)
+
+    qkvzba = (torch.randn(b, qkvzba_dim, device=device) * 0.25).to(torch.bfloat16)
+    a_log = (torch.randn(hv, device=device, dtype=torch.float32) * 0.2).contiguous()
+    dt_bias = (torch.randn(hv, device=device) * 0.2).to(torch.bfloat16)
+    conv_state0 = (torch.randn(num_slots, conv_dim, conv_w - 1, device=device) * 0.2).to(torch.bfloat16)
+    conv_weight = (torch.randn(conv_dim, conv_w, device=device) * 0.2).to(torch.bfloat16)
+    conv_bias = (torch.randn(conv_dim, device=device) * 0.1).to(torch.bfloat16)
+    norm_weight = (torch.rand(128, device=device) * 0.5 + 0.75).to(torch.bfloat16)
+    slots_list = [3, 0, -1, 6]
+    cache_indices = torch.tensor(slots_list, device=device, dtype=torch.int32)
+
+    pool = MambaPool.allocate(
+        num_slots=num_slots, num_value_heads=hv, dtype=torch.bfloat16, state_v_first=True, device=device, zero_init=False
+    )
+    pool.ssm_states.copy_((torch.randn_like(pool.ssm_states, dtype=torch.float32) * 0.15).to(torch.bfloat16))
+    ssm_before = pool.ssm_states.detach().clone()
+    cs_actual = conv_state0.clone()
+
+    adapter = HybridLinearAttnAdapter(variant="gdn", state_v_first=True, use_qk_l2norm=True, scale=scale)
+    y = adapter.super_decode(
+        qkvzba=qkvzba,
+        conv_state=cs_actual,
+        conv_weight=conv_weight,
+        conv_bias=conv_bias,
+        ssm_states=pool,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        norm_weight=norm_weight,
+        cache_indices=cache_indices,
+    )
+    torch.cuda.synchronize()
+
+    # Exact FP64 host oracle for 4-in-1 SuperDecode
+    in64 = qkvzba.detach().cpu().to(torch.float64)
+    cs_ref = conv_state0.detach().cpu().to(torch.float64).clone()
+    cw64 = conv_weight.detach().cpu().to(torch.float64)
+    cb64 = conv_bias.detach().cpu().to(torch.float64)
+    ssm_ref = ssm_before.detach().cpu().to(torch.float64).clone()
+    alog64 = a_log.detach().cpu().to(torch.float64)
+    dtb64 = dt_bias.detach().cpu().to(torch.float64)
+    nw64 = norm_weight.detach().cpu().to(torch.float64)
+    y_ref = torch.zeros((b, hv, 128), dtype=torch.float64)
+
+    for bi, slot in enumerate(slots_list):
+        if slot < 0:
+            continue
+        x_cur = in64[bi, :conv_dim]
+        s_prev = cs_ref[slot]  # [conv_dim, 3]
+        acc = s_prev[:, 0] * cw64[:, 0] + s_prev[:, 1] * cw64[:, 1] + s_prev[:, 2] * cw64[:, 2] + x_cur * cw64[:, 3] + cb64
+        cs_ref[slot, :, 0] = s_prev[:, 1]
+        cs_ref[slot, :, 1] = s_prev[:, 2]
+        cs_ref[slot, :, 2] = x_cur
+        conv_out = acc * torch.sigmoid(acc)
+        q_b = _l2norm_fp64(conv_out[:q_dim].view(hq, 128), 1e-6).repeat_interleave(hv // hq, dim=0) * scale
+        k_b = _l2norm_fp64(conv_out[q_dim : 2 * q_dim].view(hq, 128), 1e-6).repeat_interleave(hv // hq, dim=0)
+        v_b = conv_out[2 * q_dim : conv_dim].view(hv, 128)
+        z_b = in64[bi, conv_dim : conv_dim + v_dim].view(hv, 128)
+        b_raw = in64[bi, conv_dim + v_dim : conv_dim + v_dim + hv]
+        a_raw = in64[bi, conv_dim + v_dim + hv : conv_dim + v_dim + 2 * hv]
+        sp = torch.nn.functional.softplus(a_raw + dtb64, beta=1.0, threshold=20.0)
+        decay = torch.exp(-torch.exp(alog64) * sp).view(hv, 1, 1)
+        beta_v = torch.sigmoid(b_raw).view(hv, 1)
+        h_vk = ssm_ref[slot] * decay  # [hv, V, K]
+        kv_mem = torch.einsum("hvk,hk->hv", h_vk, k_b)
+        delta = (v_b - kv_mem) * beta_v
+        h_vk = h_vk + torch.einsum("hv,hk->hvk", delta, k_b)
+        ssm_ref[slot] = h_vk
+        o_b = torch.einsum("hvk,hk->hv", h_vk, q_b)
+        rms = torch.rsqrt((o_b * o_b).mean(dim=-1, keepdim=True) + 1e-6)
+        y_ref[bi] = (o_b * rms * nw64.unsqueeze(0)) * (z_b * torch.sigmoid(z_b))
+
+    assert torch.all(y[2] == 0), "padded -1 slot in super_decode must emit exact zero"
+    for unused in (1, 2, 4, 5, 7):
+        assert torch.equal(pool.ssm_states[unused], ssm_before[unused])
+        assert torch.equal(cs_actual[unused], conv_state0[unused])
+    _assert_rms("super_decode.Y", y, y_ref, 0.008)
+    _assert_rms("super_decode.SSM", pool.ssm_states, ssm_ref, 0.008)
+    _assert_rms("super_decode.conv_state", cs_actual, cs_ref, 0.008)
+
+    # HIP Graph capture + mutated replay of super_decode
+    pool_g = MambaPool.allocate(num_slots, hv, dtype=torch.bfloat16, state_v_first=True, device=device, zero_init=False)
+    pool_e = MambaPool.allocate(num_slots, hv, dtype=torch.bfloat16, state_v_first=True, device=device, zero_init=False)
+    cs_g = conv_state0.clone()
+    cs_e = conv_state0.clone()
+    out_g = torch.empty_like(y)
+
+    s = torch.cuda.Stream(device=device)
+    s.wait_stream(torch.cuda.current_stream(device=device))
+    with torch.cuda.stream(s):
+        _ = super_decode(
+            qkvzba=qkvzba, conv_state=cs_g, conv_weight=conv_weight, conv_bias=conv_bias,
+            ssm_states=pool_g, a_log=a_log, dt_bias=dt_bias, norm_weight=norm_weight,
+            cache_indices=cache_indices, out=out_g,
+        )
+    torch.cuda.current_stream(device=device).wait_stream(s)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _ = super_decode(
+            qkvzba=qkvzba, conv_state=cs_g, conv_weight=conv_weight, conv_bias=conv_bias,
+            ssm_states=pool_g, a_log=a_log, dt_bias=dt_bias, norm_weight=norm_weight,
+            cache_indices=cache_indices, out=out_g,
+        )
+
+    qkvzba.copy_((torch.randn_like(qkvzba, dtype=torch.float32) * 0.3).to(torch.bfloat16))
+    cache_indices.copy_(torch.tensor([1, -1, 4, 2], device=device, dtype=torch.int32))
+    pool_g.ssm_states.copy_(ssm_before)
+    pool_e.ssm_states.copy_(ssm_before)
+    cs_g.copy_(conv_state0)
+    cs_e.copy_(conv_state0)
+
+    out_e = super_decode(
+        qkvzba=qkvzba, conv_state=cs_e, conv_weight=conv_weight, conv_bias=conv_bias,
+        ssm_states=pool_e, a_log=a_log, dt_bias=dt_bias, norm_weight=norm_weight,
+        cache_indices=cache_indices,
+    )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_g, out_e)
+    assert torch.equal(pool_g.ssm_states, pool_e.ssm_states)
+    assert torch.equal(cs_g, cs_e)
+
+
+@gpu_only
+def test_gpu_unified_rmsnorm_gated_fp8_and_qk_l2norm_oracle():
+    """Verify `rmsnorm_gated`, `rmsnorm_gated_quant_fp8`, and `qk_l2norm_{fwd,bwd}` against FP64."""
+    device = torch.device("cuda")
+    torch.manual_seed(20261226)
+    m, hv, hq = 19, 8, 4
+    x = (torch.randn(m, hv, 128, device=device) * 0.6).to(torch.bfloat16)
+    z = (torch.randn(m, hv, 128, device=device) * 0.6).to(torch.bfloat16)
+    w = (torch.rand(hv, 128, device=device, dtype=torch.float32) * 0.5 + 0.75)
+
+    y = rmsnorm_gated(x, w, z, eps=1e-6, norm_before_gate=True)
+    x64 = x.detach().cpu().to(torch.float64)
+    z64 = z.detach().cpu().to(torch.float64)
+    w64 = w.detach().cpu().to(torch.float64).unsqueeze(0)
+    rms = torch.rsqrt((x64 * x64).mean(dim=-1, keepdim=True) + 1e-6)
+    y_ref = (x64 * rms * w64) * (z64 * torch.sigmoid(z64))
+    _assert_rms("rmsnorm_gated.bf16", y, y_ref, 0.008)
+
+    if hasattr(torch, "float8_e4m3fn"):
+        q_fp8, s_fp8 = rmsnorm_gated_quant_fp8(
+            x, w, z, eps=1e-6, norm_before_gate=True, fp8_dtype=torch.float8_e4m3fn, fp8_max=448.0
+        )
+        dequant = q_fp8.detach().cpu().to(torch.float64) * s_fp8.detach().cpu().to(torch.float64)
+        _assert_rms("rmsnorm_gated.fp8_dequant", dequant, y_ref.reshape(m, hv * 128), 0.05)
+
+    q = (torch.randn(m, hq, 128, device=device) * 0.5 + 0.1).to(torch.bfloat16)
+    k = (torch.randn(m, hq, 128, device=device) * 0.5 - 0.1).to(torch.bfloat16)
+    dqn = (torch.randn(m, hq, 128, device=device) * 0.4).to(torch.bfloat16)
+    dkn = (torch.randn(m, hq, 128, device=device) * 0.4).to(torch.bfloat16)
+    qn, kn, qr, kr = qk_l2norm_fwd(q, k, eps=1e-6, output_rstd=True)
+    dq, dk = qk_l2norm_bwd(qn, kn, qr, kr, dqn, dkn)
+
+    q64 = q.detach().cpu().to(torch.float64).requires_grad_(True)
+    k64 = k.detach().cpu().to(torch.float64).requires_grad_(True)
+    qr_ref = torch.rsqrt((q64.detach() * q64.detach()).sum(dim=-1) + 1e-6)
+    kr_ref = torch.rsqrt((k64.detach() * k64.detach()).sum(dim=-1) + 1e-6)
+    qn_ref = _l2norm_fp64(q64, 1e-6)
+    kn_ref = _l2norm_fp64(k64, 1e-6)
+    loss = (qn_ref * dqn.detach().cpu().to(torch.float64)).sum() + (kn_ref * dkn.detach().cpu().to(torch.float64)).sum()
+    dq_ref, dk_ref = torch.autograd.grad(loss, (q64, k64))
+    _assert_rms("qk_l2norm.qn", qn, qn_ref, 0.008)
+    _assert_rms("qk_l2norm.kn", kn, kn_ref, 0.008)
+    _assert_rms("qk_l2norm.qr", qr, qr_ref, 0.008)
+    _assert_rms("qk_l2norm.kr", kr, kr_ref, 0.008)
+    _assert_rms("qk_l2norm.dq", dq, dq_ref, 0.008)
+    _assert_rms("qk_l2norm.dk", dk, dk_ref, 0.008)
+
+
+@gpu_only
+def test_gpu_unified_strided_gdn_extend_and_fused_recurrent():
+    """Verify zero-copy strided GDN `extend` + `fused_recurrent_{gated_delta_rule,kda}` against FP64."""
+    from test_autograd_oracle import fp64_gdn_kda_reference
+
+    device = torch.device("cuda")
+    torch.manual_seed(20261227)
+    hq, hv, dk, dv = 2, 4, 128, 128
+    scale = 1.0 / math.sqrt(dk)
+
+    # 1. Zero-copy strided mixed_qkv GDN EXTEND
+    host_cu = [0, 33, 96]
+    t_tot = host_cu[-1]
+    qkv_dim = 2 * hq * 128 + hv * 128
+    mixed_qkv = (torch.randn(t_tot, qkv_dim, device=device) * 0.3).to(torch.bfloat16)
+    assert (int(mixed_qkv.data_ptr()) & 15) == 0
+    q_s = mixed_qkv[:, : hq * 128].view(t_tot, hq, 128)
+    k_s = mixed_qkv[:, hq * 128 : 2 * hq * 128].view(t_tot, hq, 128)
+    v_s = mixed_qkv[:, 2 * hq * 128 :].view(t_tot, hv, 128)
+    assert not q_s.is_contiguous()
+    g_s = -torch.rand(t_tot, hv, device=device, dtype=torch.float32) * 0.3 - 0.01
+    b_s = torch.rand(t_tot, hv, device=device, dtype=torch.float32) * 0.8 + 0.05
+
+    pool = MambaPool.allocate(6, hv, dk, dv, dtype=torch.float32, state_v_first=True, device=device, zero_init=False)
+    pool.ssm_states.copy_(torch.randn_like(pool.ssm_states) * 0.15)
+    pool_before = pool.ssm_states.detach().clone()
+    slots = [4, 1]
+    adapter = HybridLinearAttnAdapter("gdn", state_v_first=True, use_qk_l2norm=True, scale=scale)
+    o_ext = adapter.extend(
+        q_s, k_s, v_s, g_s, b_s,
+        ssm_states=pool,
+        cache_indices=torch.tensor(slots, device=device, dtype=torch.int32),
+        cu_seqlens=torch.tensor(host_cu, device=device, dtype=torch.int64),
+        host_cu_seqlens=host_cu,
+    )
+    h0_kv = torch.stack([pool_before[s].transpose(-1, -2).cpu().to(torch.float64) for s in slots], dim=0)
+    o_ref, ht_ref = fp64_gdn_kda_reference(
+        is_kda=False,
+        q=q_s.contiguous().unsqueeze(0).cpu(),
+        k=k_s.contiguous().unsqueeze(0).cpu(),
+        v=v_s.contiguous().unsqueeze(0).cpu(),
+        g=g_s.unsqueeze(0).cpu(),
+        beta=b_s.unsqueeze(0).cpu(),
+        scale=scale,
+        initial_state=h0_kv,
+        use_qk_l2norm=True,
+        cu_seqlens=host_cu,
+    )
+    _assert_rms("strided_gdn_extend.O", o_ext, o_ref.squeeze(0), 0.008)
+    for si, slot in enumerate(slots):
+        _assert_rms(f"strided_gdn_extend.slot{slot}", pool.ssm_states[slot], ht_ref[si].transpose(-1, -2), 0.008)
+
+    # 2. fused_recurrent_gated_delta_rule (T=1) & fused_recurrent_kda (T=5)
+    q1 = (torch.randn(3, 1, hq, dk, device=device) * 0.3).to(torch.bfloat16)
+    k1 = (torch.randn(3, 1, hq, dk, device=device) * 0.3).to(torch.bfloat16)
+    v1 = (torch.randn(3, 1, hv, dv, device=device) * 0.3).to(torch.bfloat16)
+    g1 = -torch.rand(3, 1, hv, device=device, dtype=torch.float32) * 0.3 - 0.01
+    b1 = torch.rand(3, 1, hv, device=device, dtype=torch.float32) * 0.8 + 0.05
+    h0_gdn = torch.randn(3, hv, dk, dv, device=device, dtype=torch.float32) * 0.15
+    o_g1, ht_g1 = fused_recurrent_gated_delta_rule(
+        q1, k1, v1, g1, b1, scale=scale, initial_state=h0_gdn, output_final_state=True, use_qk_l2norm=True
+    )
+    o_g1_ref, ht_g1_ref = fp64_gdn_kda_reference(
+        is_kda=False, q=q1.cpu(), k=k1.cpu(), v=v1.cpu(), g=g1.cpu(), beta=b1.cpu(),
+        scale=scale, initial_state=h0_gdn.cpu().to(torch.float64), use_qk_l2norm=True,
+    )
+    _assert_rms("fused_rec_gdn.O", o_g1, o_g1_ref, 0.008)
+    _assert_rms("fused_rec_gdn.HT", ht_g1, ht_g1_ref, 0.008)
+
+    qk = (torch.randn(3, 5, hq, dk, device=device) * 0.3).to(torch.bfloat16)
+    kk = (torch.randn(3, 5, hq, dk, device=device) * 0.3).to(torch.bfloat16)
+    vk = (torch.randn(3, 5, hv, dv, device=device) * 0.3).to(torch.bfloat16)
+    gk = -torch.rand(3, 5, hv, dk, device=device, dtype=torch.float32) * 0.3 - 0.01
+    bk = (torch.rand(3, 5, hv, device=device, dtype=torch.float32) * 0.8 + 0.05).to(torch.bfloat16)
+    h0_kda = torch.randn(3, hv, dk, dv, device=device, dtype=torch.float32) * 0.15
+    o_k5, ht_k5 = fused_recurrent_kda(
+        qk, kk, vk, gk, bk, scale=scale, initial_state=h0_kda, output_final_state=True, use_qk_l2norm=True
+    )
+    o_k5_ref, ht_k5_ref = fp64_gdn_kda_reference(
+        is_kda=True, q=qk.cpu(), k=kk.cpu(), v=vk.cpu(), g=gk.cpu(), beta=bk.cpu(),
+        scale=scale, initial_state=h0_kda.cpu().to(torch.float64), use_qk_l2norm=True,
+    )
+    _assert_rms("fused_rec_kda.O", o_k5, o_k5_ref, 0.008)
+    _assert_rms("fused_rec_kda.HT", ht_k5, ht_k5_ref, 0.008)

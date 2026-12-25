@@ -8,6 +8,7 @@ it mirrors every constant, enum, bitflag, struct, and function exported by
 """
 from __future__ import annotations
 
+import atexit
 import ctypes
 import os
 import sys
@@ -57,6 +58,23 @@ class HcuLaFlags(IntFlag):
     INTERMEDIATE_STATE_BF16 = 1 << 10
     AUTO_CP = 1 << 11
     LITERAL_ZERO_SCALE = 1 << 12
+
+
+class HcuLaSuperDecodeFlags(IntFlag):
+    NONE = 0
+    CONV_SILU = 1 << 0
+    USE_QK_L2NORM = 1 << 1
+    NORM_BEFORE_GATE = 1 << 2
+    SSM_IS_BF16 = 1 << 3
+    CONV_STATE_IS_FP32 = 1 << 4
+    CONV_W_IS_FP32 = 1 << 5
+    CONV_BIAS_IS_FP32 = 1 << 6
+    AB_IS_FP32 = 1 << 7
+    DT_BIAS_IS_FP32 = 1 << 8
+    NORM_W_IS_FP32 = 1 << 9
+    NORM_W_SHARED = 1 << 10
+    IDX_IS_I32 = 1 << 11
+    SKIP_CONV = 1 << 12
 
 
 ALL_VALID_FLAGS: int = int(
@@ -283,12 +301,60 @@ class HcuLaRecurrentParams(ctypes.Structure):
     ]
 
 
+class HcuLaSuperDecodeParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("abi_version", ctypes.c_uint32),
+        ("variant", ctypes.c_int),
+        ("flags", ctypes.c_uint32),
+        ("q_ptr", ctypes.c_void_p),
+        ("k_ptr", ctypes.c_void_p),
+        ("v_ptr", ctypes.c_void_p),
+        ("z_ptr", ctypes.c_void_p),
+        ("a_ptr", ctypes.c_void_p),
+        ("b_ptr", ctypes.c_void_p),
+        ("a_log_ptr", ctypes.c_void_p),
+        ("dt_bias_ptr", ctypes.c_void_p),
+        ("conv_state_ptr", ctypes.c_void_p),
+        ("conv_weight_ptr", ctypes.c_void_p),
+        ("conv_bias_ptr", ctypes.c_void_p),
+        ("ssm_state_ptr", ctypes.c_void_p),
+        ("norm_weight_ptr", ctypes.c_void_p),
+        ("cache_indices_ptr", ctypes.c_void_p),
+        ("out_ptr", ctypes.c_void_p),
+        ("q_row_stride_elems", ctypes.c_int64),
+        ("k_row_stride_elems", ctypes.c_int64),
+        ("v_row_stride_elems", ctypes.c_int64),
+        ("z_row_stride_elems", ctypes.c_int64),
+        ("a_row_stride_elems", ctypes.c_int64),
+        ("b_row_stride_elems", ctypes.c_int64),
+        ("out_row_stride_elems", ctypes.c_int64),
+        ("conv_state_slot_stride_elems", ctypes.c_int64),
+        ("conv_state_dim_stride_elems", ctypes.c_int64),
+        ("conv_state_tok_stride_elems", ctypes.c_int64),
+        ("conv_w_dim_stride_elems", ctypes.c_int64),
+        ("conv_w_tok_stride_elems", ctypes.c_int64),
+        ("ssm_slot_stride_elems", ctypes.c_int64),
+        ("batch_size", ctypes.c_int),
+        ("num_query_heads", ctypes.c_int),
+        ("num_value_heads", ctypes.c_int),
+        ("num_state_slots", ctypes.c_int),
+        ("conv_width", ctypes.c_int),
+        ("num_xcds", ctypes.c_int),
+        ("scale", ctypes.c_float),
+        ("l2norm_eps", ctypes.c_float),
+        ("rms_eps", ctypes.c_float),
+        ("reserved0", ctypes.c_uint32),
+    ]
+
+
 EXPECTED_STRUCT_SIZES: Dict[type, int] = {
     HcuLaTopology: 112,
     HcuLaGateFusion: 80,
     HcuLaFwdParams: 344,
     HcuLaBwdParams: 424,
     HcuLaRecurrentParams: 288,
+    HcuLaSuperDecodeParams: 280,
 }
 
 EXPECTED_FIELD_OFFSETS: Dict[Tuple[type, str], int] = {
@@ -328,6 +394,14 @@ EXPECTED_FIELD_OFFSETS: Dict[Tuple[type, str], int] = {
     (HcuLaRecurrentParams, "write_w_ptr"): 248,
     (HcuLaRecurrentParams, "o_ptr"): 264,
     (HcuLaRecurrentParams, "intermediate_states_out_ptr"): 280,
+    (HcuLaSuperDecodeParams, "struct_size"): 0,
+    (HcuLaSuperDecodeParams, "q_ptr"): 16,
+    (HcuLaSuperDecodeParams, "out_ptr"): 128,
+    (HcuLaSuperDecodeParams, "q_row_stride_elems"): 136,
+    (HcuLaSuperDecodeParams, "ssm_slot_stride_elems"): 232,
+    (HcuLaSuperDecodeParams, "batch_size"): 240,
+    (HcuLaSuperDecodeParams, "rms_eps"): 272,
+    (HcuLaSuperDecodeParams, "reserved0"): 276,
 }
 
 
@@ -395,6 +469,8 @@ def discover_library_path(lib_path: Optional[Union[str, os.PathLike[str]]] = Non
         pkg_dir,
         pkg_dir / "lib",
         repo_root / "build",
+        repo_root / "build_938",
+        repo_root / "build_936",
         repo_root / "build_host",
         repo_root / "build-release",
         Path.cwd() / "build",
@@ -423,10 +499,35 @@ def discover_library_path(lib_path: Optional[Union[str, os.PathLike[str]]] = Non
     )
 
 
+def get_library_path(lib_path: Optional[Union[str, os.PathLike[str]]] = None) -> Path:
+    """Return resolved `Path` to `libhcu_linear_attn.so`."""
+    return Path(discover_library_path(lib_path))
+
+
+def get_include_dir() -> Path:
+    """Return directory containing `hcu_la_c_api.h` (bundled wheel or source tree)."""
+    pkg_dir = Path(__file__).resolve().parent
+    bundled = pkg_dir / "include"
+    if (bundled / "hcu_la_c_api.h").is_file():
+        return bundled
+    repo_inc = pkg_dir.parent.parent / "include"
+    return repo_inc
+
+
+def get_build_info() -> Optional[str]:
+    """Return contents of bundled `BUILD_INFO.txt` if present in a wheel install."""
+    pkg_dir = Path(__file__).resolve().parent
+    info_path = pkg_dir / "lib" / "BUILD_INFO.txt"
+    if info_path.is_file():
+        return info_path.read_text(encoding="utf-8")
+    return None
+
+
 def _configure_cdll_signatures(raw: ctypes.CDLL) -> None:
     fwd_p = ctypes.POINTER(HcuLaFwdParams)
     bwd_p = ctypes.POINTER(HcuLaBwdParams)
     rec_p = ctypes.POINTER(HcuLaRecurrentParams)
+    sdec_p = ctypes.POINTER(HcuLaSuperDecodeParams)
     i64_p = ctypes.POINTER(ctypes.c_int64)
     int_p = ctypes.POINTER(ctypes.c_int)
 
@@ -447,6 +548,15 @@ def _configure_cdll_signatures(raw: ctypes.CDLL) -> None:
 
     raw.hcu_la_fwd_run.argtypes = [fwd_p, ctypes.c_void_p]
     raw.hcu_la_fwd_run.restype = ctypes.c_int
+
+    raw.hcu_la_fwd_strided_run.argtypes = [
+        fwd_p,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+    ]
+    raw.hcu_la_fwd_strided_run.restype = ctypes.c_int
 
     raw.hcu_la_bwd_params_init.argtypes = [bwd_p]
     raw.hcu_la_bwd_params_init.restype = None
@@ -472,6 +582,86 @@ def _configure_cdll_signatures(raw: ctypes.CDLL) -> None:
     raw.hcu_la_recurrent_run.argtypes = [rec_p, ctypes.c_void_p]
     raw.hcu_la_recurrent_run.restype = ctypes.c_int
 
+    raw.hcu_la_super_decode_params_init.argtypes = [sdec_p]
+    raw.hcu_la_super_decode_params_init.restype = None
+
+    raw.hcu_la_super_decode_validate.argtypes = [sdec_p]
+    raw.hcu_la_super_decode_validate.restype = ctypes.c_int
+
+    raw.hcu_la_super_decode_run.argtypes = [sdec_p, ctypes.c_void_p]
+    raw.hcu_la_super_decode_run.restype = ctypes.c_int
+
+    raw.hcu_la_rmsnorm_gated_bf16.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+    ]
+    raw.hcu_la_rmsnorm_gated_bf16.restype = ctypes.c_int
+
+    raw.hcu_la_rmsnorm_gated_quant_fp8.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+    ]
+    raw.hcu_la_rmsnorm_gated_quant_fp8.restype = ctypes.c_int
+
+    raw.hcu_la_qk_l2norm_fwd.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_void_p,
+    ]
+    raw.hcu_la_qk_l2norm_fwd.restype = ctypes.c_int
+
+    raw.hcu_la_qk_l2norm_bwd.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    raw.hcu_la_qk_l2norm_bwd.restype = ctypes.c_int
+
     raw.hcu_la_prepare_varlen_chunk_offsets.argtypes = [
         i64_p,
         ctypes.c_int,
@@ -481,6 +671,9 @@ def _configure_cdll_signatures(raw: ctypes.CDLL) -> None:
         int_p,
     ]
     raw.hcu_la_prepare_varlen_chunk_offsets.restype = ctypes.c_int
+
+    raw.hcu_la_release_caches.argtypes = []
+    raw.hcu_la_release_caches.restype = None
 
     raw.hcu_la_status_string.argtypes = [ctypes.c_int]
     raw.hcu_la_status_string.restype = ctypes.c_char_p
@@ -497,6 +690,7 @@ class HcuLaLibrary:
         self.raw = cdll if cdll is not None else ctypes.CDLL(path)
         _configure_cdll_signatures(self.raw)
         self.verify_abi()
+        atexit.register(self.release_caches)
 
     def verify_abi(self) -> None:
         """Runtime check that the loaded `.so` matches our struct sizes and ABI v1."""
@@ -527,6 +721,18 @@ class HcuLaLibrary:
                 f"ABI mismatch in {self.path} for HcuLaRecurrentParams: "
                 f"struct_size={rec.struct_size} (expected {ctypes.sizeof(HcuLaRecurrentParams)}), "
                 f"abi_version={rec.abi_version} (expected {HCU_LA_ABI_VERSION})"
+            )
+
+        sdec = HcuLaSuperDecodeParams()
+        self.raw.hcu_la_super_decode_params_init(ctypes.byref(sdec))
+        if (
+            sdec.struct_size != ctypes.sizeof(HcuLaSuperDecodeParams)
+            or sdec.abi_version != HCU_LA_ABI_VERSION
+        ):
+            raise RuntimeError(
+                f"ABI mismatch in {self.path} for HcuLaSuperDecodeParams: "
+                f"struct_size={sdec.struct_size} (expected {ctypes.sizeof(HcuLaSuperDecodeParams)}), "
+                f"abi_version={sdec.abi_version} (expected {HCU_LA_ABI_VERSION})"
             )
 
         ok_str = self.status_string(HcuLaStatus.SUCCESS)
@@ -575,6 +781,26 @@ class HcuLaLibrary:
             int(self.raw.hcu_la_fwd_run(ctypes.byref(params), ctypes.c_void_p(stream if stream else 0)))
         )
 
+    def fwd_strided_run(
+        self,
+        params: HcuLaFwdParams,
+        q_row_stride_elems: int = 0,
+        k_row_stride_elems: int = 0,
+        v_row_stride_elems: int = 0,
+        stream: int = 0,
+    ) -> HcuLaStatus:
+        return HcuLaStatus(
+            int(
+                self.raw.hcu_la_fwd_strided_run(
+                    ctypes.byref(params),
+                    ctypes.c_int64(q_row_stride_elems),
+                    ctypes.c_int64(k_row_stride_elems),
+                    ctypes.c_int64(v_row_stride_elems),
+                    ctypes.c_void_p(stream if stream else 0),
+                )
+            )
+        )
+
     def bwd_params_init(self, params: Optional[HcuLaBwdParams] = None) -> HcuLaBwdParams:
         p = params if params is not None else HcuLaBwdParams()
         self.raw.hcu_la_bwd_params_init(ctypes.byref(p))
@@ -615,6 +841,171 @@ class HcuLaLibrary:
             int(self.raw.hcu_la_recurrent_run(ctypes.byref(params), ctypes.c_void_p(stream if stream else 0)))
         )
 
+    def super_decode_params_init(
+        self, params: Optional[HcuLaSuperDecodeParams] = None
+    ) -> HcuLaSuperDecodeParams:
+        p = params if params is not None else HcuLaSuperDecodeParams()
+        self.raw.hcu_la_super_decode_params_init(ctypes.byref(p))
+        return p
+
+    def super_decode_validate(self, params: HcuLaSuperDecodeParams) -> HcuLaStatus:
+        return HcuLaStatus(int(self.raw.hcu_la_super_decode_validate(ctypes.byref(params))))
+
+    def super_decode_run(self, params: HcuLaSuperDecodeParams, stream: int = 0) -> HcuLaStatus:
+        return HcuLaStatus(
+            int(self.raw.hcu_la_super_decode_run(ctypes.byref(params), ctypes.c_void_p(stream if stream else 0)))
+        )
+
+    def rmsnorm_gated_bf16(
+        self,
+        x_ptr: int,
+        z_ptr: int,
+        w_ptr: int,
+        y_ptr: int,
+        num_rows: int,
+        num_heads: int,
+        head_dim: int,
+        w_is_fp32: int,
+        w_per_head_shared: int,
+        norm_before_gate: int,
+        eps: float,
+        x_row_stride_elems: int = 0,
+        z_row_stride_elems: int = 0,
+        y_row_stride_elems: int = 0,
+        stream: int = 0,
+    ) -> HcuLaStatus:
+        return HcuLaStatus(
+            int(
+                self.raw.hcu_la_rmsnorm_gated_bf16(
+                    ctypes.c_void_p(x_ptr if x_ptr else 0),
+                    ctypes.c_void_p(z_ptr if z_ptr else 0),
+                    ctypes.c_void_p(w_ptr if w_ptr else 0),
+                    ctypes.c_void_p(y_ptr if y_ptr else 0),
+                    ctypes.c_int64(num_rows),
+                    ctypes.c_int(num_heads),
+                    ctypes.c_int(head_dim),
+                    ctypes.c_int(w_is_fp32),
+                    ctypes.c_int(w_per_head_shared),
+                    ctypes.c_int(norm_before_gate),
+                    ctypes.c_float(eps),
+                    ctypes.c_int64(x_row_stride_elems),
+                    ctypes.c_int64(z_row_stride_elems),
+                    ctypes.c_int64(y_row_stride_elems),
+                    ctypes.c_void_p(stream if stream else 0),
+                )
+            )
+        )
+
+    def rmsnorm_gated_quant_fp8(
+        self,
+        x_ptr: int,
+        z_ptr: int,
+        w_ptr: int,
+        q_out_ptr: int,
+        scale_out_ptr: int,
+        num_rows: int,
+        num_heads: int,
+        head_dim: int,
+        w_is_fp32: int,
+        w_per_head_shared: int,
+        norm_before_gate: int,
+        fp8_is_fnuz: int,
+        eps: float,
+        fp8_max: float = 0.0,
+        min_scale: float = 1e-12,
+        x_row_stride_elems: int = 0,
+        z_row_stride_elems: int = 0,
+        q_row_stride_elems: int = 0,
+        stream: int = 0,
+    ) -> HcuLaStatus:
+        return HcuLaStatus(
+            int(
+                self.raw.hcu_la_rmsnorm_gated_quant_fp8(
+                    ctypes.c_void_p(x_ptr if x_ptr else 0),
+                    ctypes.c_void_p(z_ptr if z_ptr else 0),
+                    ctypes.c_void_p(w_ptr if w_ptr else 0),
+                    ctypes.c_void_p(q_out_ptr if q_out_ptr else 0),
+                    ctypes.c_void_p(scale_out_ptr if scale_out_ptr else 0),
+                    ctypes.c_int64(num_rows),
+                    ctypes.c_int(num_heads),
+                    ctypes.c_int(head_dim),
+                    ctypes.c_int(w_is_fp32),
+                    ctypes.c_int(w_per_head_shared),
+                    ctypes.c_int(norm_before_gate),
+                    ctypes.c_int(fp8_is_fnuz),
+                    ctypes.c_float(eps),
+                    ctypes.c_float(fp8_max),
+                    ctypes.c_float(min_scale),
+                    ctypes.c_int64(x_row_stride_elems),
+                    ctypes.c_int64(z_row_stride_elems),
+                    ctypes.c_int64(q_row_stride_elems),
+                    ctypes.c_void_p(stream if stream else 0),
+                )
+            )
+        )
+
+    def qk_l2norm_fwd(
+        self,
+        q_ptr: int,
+        k_ptr: int,
+        q_norm_ptr: int,
+        k_norm_ptr: int,
+        q_rstd_ptr: int,
+        k_rstd_ptr: int,
+        num_rows: int,
+        num_query_heads: int,
+        eps: float = 1e-6,
+        stream: int = 0,
+    ) -> HcuLaStatus:
+        return HcuLaStatus(
+            int(
+                self.raw.hcu_la_qk_l2norm_fwd(
+                    ctypes.c_void_p(q_ptr if q_ptr else 0),
+                    ctypes.c_void_p(k_ptr if k_ptr else 0),
+                    ctypes.c_void_p(q_norm_ptr if q_norm_ptr else 0),
+                    ctypes.c_void_p(k_norm_ptr if k_norm_ptr else 0),
+                    ctypes.c_void_p(q_rstd_ptr if q_rstd_ptr else 0),
+                    ctypes.c_void_p(k_rstd_ptr if k_rstd_ptr else 0),
+                    ctypes.c_int64(num_rows),
+                    ctypes.c_int(num_query_heads),
+                    ctypes.c_float(eps),
+                    ctypes.c_void_p(stream if stream else 0),
+                )
+            )
+        )
+
+    def qk_l2norm_bwd(
+        self,
+        q_norm_ptr: int,
+        k_norm_ptr: int,
+        q_rstd_ptr: int,
+        k_rstd_ptr: int,
+        dq_norm_ptr: int,
+        dk_norm_ptr: int,
+        dq_ptr: int,
+        dk_ptr: int,
+        num_rows: int,
+        num_query_heads: int,
+        stream: int = 0,
+    ) -> HcuLaStatus:
+        return HcuLaStatus(
+            int(
+                self.raw.hcu_la_qk_l2norm_bwd(
+                    ctypes.c_void_p(q_norm_ptr if q_norm_ptr else 0),
+                    ctypes.c_void_p(k_norm_ptr if k_norm_ptr else 0),
+                    ctypes.c_void_p(q_rstd_ptr if q_rstd_ptr else 0),
+                    ctypes.c_void_p(k_rstd_ptr if k_rstd_ptr else 0),
+                    ctypes.c_void_p(dq_norm_ptr if dq_norm_ptr else 0),
+                    ctypes.c_void_p(dk_norm_ptr if dk_norm_ptr else 0),
+                    ctypes.c_void_p(dq_ptr if dq_ptr else 0),
+                    ctypes.c_void_p(dk_ptr if dk_ptr else 0),
+                    ctypes.c_int64(num_rows),
+                    ctypes.c_int(num_query_heads),
+                    ctypes.c_void_p(stream if stream else 0),
+                )
+            )
+        )
+
     def prepare_varlen_chunk_offsets(
         self,
         host_cu_seqlens: Sequence[int],
@@ -639,6 +1030,9 @@ class HcuLaLibrary:
         )
         self.check_status(st, context="hcu_la_prepare_varlen_chunk_offsets")
         return tuple(int(co_arr[i]) for i in range(num_sequences + 1)), int(total_chunks.value)
+
+    def release_caches(self) -> None:
+        self.raw.hcu_la_release_caches()
 
 
 _LIB_CACHE: Dict[str, HcuLaLibrary] = {}
@@ -679,6 +1073,18 @@ def clear_library_cache() -> None:
     global _ACTIVE_LIB
     _ACTIVE_LIB = None
     _LIB_CACHE.clear()
+
+
+def release_caches() -> None:
+    """Release internal scratch caches across any loaded `libhcu_linear_attn.so` handles."""
+    seen = set()
+    if _ACTIVE_LIB is not None and hasattr(_ACTIVE_LIB, "release_caches"):
+        _ACTIVE_LIB.release_caches()
+        seen.add(id(_ACTIVE_LIB))
+    for lib in list(_LIB_CACHE.values()):
+        if id(lib) not in seen and hasattr(lib, "release_caches"):
+            lib.release_caches()
+            seen.add(id(lib))
 
 
 def make_host_i64_array(values: Iterable[int]) -> Tuple[Any, int]:
@@ -726,6 +1132,8 @@ __all__ = [
     "HcuLaLibrary",
     "HcuLaRecurrentParams",
     "HcuLaStatus",
+    "HcuLaSuperDecodeFlags",
+    "HcuLaSuperDecodeParams",
     "HcuLaTopology",
     "HcuLaVariant",
     "EXPECTED_FIELD_OFFSETS",
@@ -734,9 +1142,13 @@ __all__ = [
     "clear_library_cache",
     "current_hip_stream",
     "discover_library_path",
+    "get_build_info",
+    "get_include_dir",
     "get_library",
+    "get_library_path",
     "load_library",
     "make_host_i64_array",
+    "release_caches",
     "resolve_ckpt_mode",
     "resolve_variant",
     "set_library",

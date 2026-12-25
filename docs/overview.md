@@ -1,5 +1,7 @@
 # `hcu-linear-attention` (`gfx936` / `gfx938`) Overview
 
+> Public API Reference: [English (`docs/api.md`)](api.md) | [简体中文 (`docs/api_zh.md`)](api_zh.md)
+
 ## Top-Level Engineering Invariants
 
 1. **Zero Accuracy-for-Speed Tradeoff**: Never relax numerical accuracy for speed; all `gfx936` and `gfx938` paths (GDN & KDA) clear CPU FP64 token-oracle checks (including correlated `st17..19` / `st22` `corrK`, 64-bit state strides, and pre-launch overlap validation).
@@ -20,7 +22,7 @@
 
 | Variant | Status on `gfx936` / `gfx938` | Implementation / Reserved Location |
 | --- | --- | --- |
-| **GDN** ([design](operators/gdn/design.md)) | **Implemented** (`C=32, K=128, V=128`: Prefill, BWD, Auto-CP, Decode, Super Decode, `RMSNormGated`) | `csrc/ops/gdn/gfx936-gfx938/`, `include/hcu_la_c_api.h`, `include/compat/flash_qla_c_api.h` |
+| **GDN** ([design](operators/gdn/design.md)) | **Implemented** (`C=32, K=128, V=128`: Prefill, Paged `EXTEND`, BWD, Auto-CP, Decode, 4-in-1 `SuperDecode`, `RMSNormGated`) | `csrc/ops/gdn/gfx936-gfx938/`, `csrc/ops/gdn/gdn_dispatch.{h,cpp}`, `include/hcu_la_c_api.h` |
 | **KDA** ([design](operators/kda/design.md)) | **Implemented** (`C=32, K=128, V=128`: Prefill, Paged `EXTEND`, Auto-CP, BWD `I3`/`FACTORS_ONLY`/`FULL_WITH_H`, `DECODE`, `TARGET_VERIFY` chain & EAGLE) | `csrc/ops/kda/gfx936-gfx938/`, `csrc/ops/kda/kda_dispatch.{h,cpp}`, `include/hcu_la_c_api.h` |
 | **Mamba-2** | Reserved empty directory (`HCU_LA_STATUS_UNSUPPORTED`) | `csrc/ops/mamba2/gfx936-gfx938/` |
 | **GDP** | Reserved empty directory (`HCU_LA_STATUS_UNSUPPORTED`) | `csrc/ops/gdp/gfx936-gfx938/` |
@@ -29,4 +31,4 @@
 ## Verification
 
 - **Build & Static Gates**: `HCU_LA_HOST_ONLY=ON` (`ctest`), `BUILD_DIR=build_938 ./build.sh -DGFX_VERSION=938`, `BUILD_DIR=build_936 ./build.sh -DGFX_VERSION=936` (each automatically runs `gates/check_asm_gates_gfx938.py --arch gfx{938,936}` supporting both ROCm 6.3.3 CoV5 and ROCm 7 CoV6), and `gates/audit_vram_ledger.py`.
-- **Unit & GPU Verification**: `tests/python/{test_host_contracts,test_python_wrapper,test_abi_and_fake,test_autograd_oracle,test_hip_graph_and_sglang}.py`, `./test_hcu_la_c11_header`, `./test_hcu_la_c_api_host`, `./test_kda_e2e --mode=all --smoke=0 [--bench=1]`, `./test_flash_qla_c_api --api-check-only=1 --vram-audit=1 --self-test=1 --decode-test=1`, and `tests/compat/gdn/bench_gfx938_roofline.py`.
+- **Unit & GPU Verification**: `tests/python/{test_host_contracts,test_python_wrapper,test_abi_and_fake,test_autograd_oracle,test_hip_graph_and_sglang}.py`, `./test_hcu_la_c11_header`, `./test_hcu_la_c_api_host`, `./test_kda_e2e --mode=all --smoke=0 [--bench=1]`, `./test_gdn_e2e --api-check-only=1 --vram-audit=1 --self-test=1 --decode-test=1`, and `tests/gdn/bench_gfx938_roofline.py`.

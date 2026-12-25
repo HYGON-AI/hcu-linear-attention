@@ -12,7 +12,7 @@
 //       * `include/gfx938/prefill_gfx938.h`
 //       * `include/gfx938/bwd_gfx938.h`
 
-#include "compat/flash_qla_c_api.h"
+#include "ops/gdn/gfx936-gfx938/gdn_internal_api.h"
 
 #include "common/autocp_plan.h"
 #include "ops/gdn/gfx936-gfx938/arch_dispatch.h"
@@ -1607,6 +1607,42 @@ int flash_qla_fwd_paged(const FlashQlaFwdPagedParams* params, hipStream_t stream
     return flashqla::gfx938::launch_fwd_common(
         &params->base.base, params->base.use_qk_l2norm, params->base.l2norm_eps,
         params->base.cp_h0_ptr, params->base.cp_h0_bytes, stream, true, &cfg);
+}
+
+int flash_qla_fwd_paged_strided(
+    const FlashQlaFwdPagedParams* params,
+    int64_t q_row_stride_elems,
+    int64_t k_row_stride_elems,
+    int64_t v_row_stride_elems,
+    hipStream_t stream) {
+    if (!params) return FLASH_QLA_STATUS_INVALID_VALUE;
+    if (q_row_stride_elems < 0 || k_row_stride_elems < 0 || v_row_stride_elems < 0 ||
+        q_row_stride_elems > std::numeric_limits<int>::max() ||
+        k_row_stride_elems > std::numeric_limits<int>::max() ||
+        v_row_stride_elems > std::numeric_limits<int>::max()) {
+        return FLASH_QLA_STATUS_INVALID_VALUE;
+    }
+    const int min_qk = (params->base.base.num_query_heads > 0)
+        ? (params->base.base.num_query_heads * 128) : 0;
+    const int min_v = (params->base.base.num_value_heads > 0)
+        ? (params->base.base.num_value_heads * 128) : 0;
+    const int qs = (q_row_stride_elems == 0 || q_row_stride_elems == min_qk)
+        ? 0 : static_cast<int>(q_row_stride_elems);
+    const int ks = (k_row_stride_elems == 0 || k_row_stride_elems == min_qk)
+        ? 0 : static_cast<int>(k_row_stride_elems);
+    const int vs = (v_row_stride_elems == 0 || v_row_stride_elems == min_v)
+        ? 0 : static_cast<int>(v_row_stride_elems);
+    const flashqla::gfx938::FwdPagedStateConfig cfg{
+        params->state_indices_ptr,
+        params->state_indices_is_i32,
+        params->paged_state_flags,
+        params->state_slot_stride_elems,
+        params->num_state_slots,
+    };
+    return flashqla::gfx938::launch_fwd_common(
+        &params->base.base, params->base.use_qk_l2norm, params->base.l2norm_eps,
+        params->base.cp_h0_ptr, params->base.cp_h0_bytes, stream, true, &cfg,
+        nullptr, qs, ks, vs);
 }
 
 int flash_qla_fwd_paged_auto_strided(

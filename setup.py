@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Build a py3-none-linux_x86_64 wheel bundling libflash_qla.so and flash_qla_c_api.h."""
+"""Build a py3-none-linux_x86_64 wheel bundling libhcu_linear_attn.so and hcu_la_c_api.h."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ BASE_VERSION = "0.1.0"
 
 
 def _package_version() -> str:
-    local = os.environ.get("FLASH_QLA_LOCAL_VERSION", "").strip()
+    local = os.environ.get("HCU_LA_LOCAL_VERSION", "").strip()
     return f"{BASE_VERSION}+{local}" if local else BASE_VERSION
 
 
@@ -58,15 +58,15 @@ def _build_lib_with_cmake(build_dir: Path) -> Path:
         f"-DGFX_VERSION={gfx_version}",
         "-DHCU_LA_BUILD_ASM_GATES=OFF",
         "-DHCU_LA_BUILD_TESTS=OFF",
-        "-DBUILD_ASM=OFF",
-        "-DBUILD_TESTS=OFF",
     ]
     clang_dir = os.environ.get("CLANG_TOOLCHAIN_DIR", "").strip()
     if clang_dir:
         cmake_args.append(f"-DCLANG_TOOLCHAIN_DIR={clang_dir}")
     subprocess.check_call(cmake_args)
-    jobs = os.environ.get("FLASH_QLA_BUILD_JOBS", str(min(os.cpu_count() or 8, 32)))
-    subprocess.check_call(["cmake", "--build", str(build_dir), "--target", "hcu_linear_attn_all", f"-j{jobs}"])
+    jobs = os.environ.get("HCU_LA_BUILD_JOBS", str(min(os.cpu_count() or 8, 32)))
+    subprocess.check_call(
+        ["cmake", "--build", str(build_dir), "--target", "hcu_linear_attn_all", f"-j{jobs}"]
+    )
     lib_path = build_dir / "libhcu_linear_attn.so"
     if not lib_path.is_file():
         raise FileNotFoundError(f"CMake build succeeded but {lib_path} is missing")
@@ -76,30 +76,26 @@ def _build_lib_with_cmake(build_dir: Path) -> Path:
 class BuildPyWithLib(_build_py):
     def run(self) -> None:
         super().run()
-        pkg_out = Path(self.build_lib) / "flash_qla"
-        lib_dir = pkg_out / "_lib"
-        inc_dir = pkg_out / "_include"
+        pkg_out = Path(self.build_lib) / "hcu_linear_attn"
+        lib_dir = pkg_out / "lib"
+        inc_dir = pkg_out / "include"
         lib_dir.mkdir(parents=True, exist_ok=True)
         inc_dir.mkdir(parents=True, exist_ok=True)
 
-        shutil.copy2(ROOT / "include" / "compat" / "flash_qla_c_api.h", inc_dir / "flash_qla_c_api.h")
-        if (ROOT / "include" / "hcu_la_c_api.h").is_file():
-            shutil.copy2(ROOT / "include" / "hcu_la_c_api.h", inc_dir / "hcu_la_c_api.h")
+        shutil.copy2(ROOT / "include" / "hcu_la_c_api.h", inc_dir / "hcu_la_c_api.h")
 
-        prebuilt = os.environ.get("FLASH_QLA_PREBUILT_LIB", "").strip() or os.environ.get("HCU_LA_PREBUILT_LIB", "").strip()
+        prebuilt = os.environ.get("HCU_LA_PREBUILT_LIB", "").strip()
         if prebuilt:
             src_lib = Path(prebuilt).expanduser().resolve()
             if not src_lib.is_file():
                 raise FileNotFoundError(f"Prebuilt library not found: {src_lib}")
-            shutil.copy2(src_lib, lib_dir / "libflash_qla.so")
             shutil.copy2(src_lib, lib_dir / "libhcu_linear_attn.so")
         else:
             with tempfile.TemporaryDirectory(prefix="hcu_la_wheel_build_") as tmp:
                 built = _build_lib_with_cmake(Path(tmp))
-                shutil.copy2(built, lib_dir / "libflash_qla.so")
                 shutil.copy2(built, lib_dir / "libhcu_linear_attn.so")
 
-        build_info = os.environ.get("FLASH_QLA_BUILD_INFO", "").strip()
+        build_info = os.environ.get("HCU_LA_BUILD_INFO", "").strip()
         if build_info:
             info_path = Path(build_info).expanduser().resolve()
             if info_path.is_file():
@@ -121,9 +117,9 @@ if _bdist_wheel is not None:
 
 
 setup(
-    name="flash-qla",
+    name="hcu-linear-attention",
     version=_package_version(),
-    description="HCU Linear Attention (gfx936/gfx938) native BF16 GDN & KDA operator library (ctypes + PyTorch Tensor wrapper)",
+    description="HCU Linear Attention (gfx936/gfx938) native BF16 GDN & KDA operator library (C11 ABI + PyTorch/FLA/SGLang)",
     long_description=(ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").is_file() else "",
     long_description_content_type="text/markdown",
     license="Apache-2.0",

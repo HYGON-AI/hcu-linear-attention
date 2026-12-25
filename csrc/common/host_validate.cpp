@@ -45,6 +45,23 @@ bool mul3_overflow(std::size_t a, std::size_t b, std::size_t c, std::size_t* out
     return mul_overflow(t, c, out);
 }
 
+bool strided_span_bytes(std::size_t rows,
+                        std::size_t stride_elems,
+                        std::size_t width_elems,
+                        std::size_t elem_bytes,
+                        std::size_t* out) noexcept {
+    if (rows == 0 || width_elems == 0 || elem_bytes == 0) {
+        *out = 0;
+        return true;
+    }
+    std::size_t off = 0;
+    if (mul_overflow(rows - 1u, stride_elems, &off) ||
+        off > std::numeric_limits<std::size_t>::max() - width_elems) {
+        return false;
+    }
+    return !mul_overflow(off + width_elems, elem_bytes, out);
+}
+
 std::size_t align_up(std::size_t x, std::size_t align) noexcept {
     const std::size_t rem = x % align;
     return rem == 0 ? x : (x + (align - rem));
@@ -638,19 +655,6 @@ HcuLaStatus validate_recurrent_params(const HcuLaRecurrentParams* p) noexcept {
         (p->variant == HCU_LA_VARIANT_KDA || p->variant == HCU_LA_VARIANT_GDN2) ? (dk * g_in_elem) : g_in_elem;
     const std::size_t beta_per_tok = (p->variant == HCU_LA_VARIANT_GDN2) ? (dk * beta_in_elem) : beta_in_elem;
 
-    auto strided_span_bytes = [](std::size_t rows, std::size_t stride, std::size_t width,
-                                 std::size_t elem_sz, std::size_t* out) noexcept -> bool {
-        if (rows == 0) {
-            *out = 0;
-            return true;
-        }
-        std::size_t off = 0;
-        if (mul_overflow(rows - 1u, stride, &off) || off > std::numeric_limits<std::size_t>::max() - width) {
-            return false;
-        }
-        return !mul_overflow(off + width, elem_sz, out);
-    };
-
     std::size_t rq_b = 0, rk_b = 0, rv_b = 0, rg_b = 0, rbeta_b = 0, rw_b = 0, ro_b = 0;
     if (!strided_span_bytes(btq, q_row_elems, q_row_w, 2u, &rq_b) ||
         !strided_span_bytes(kv_rows, k_row_elems, k_row_w, 2u, &rk_b) ||
@@ -820,6 +824,506 @@ std::size_t compute_fwd_cp_cache_bytes(const HcuLaFwdParams* p) noexcept {
     return max_segs * static_cast<std::size_t>(t.num_value_heads) *
            static_cast<std::size_t>(t.head_dim_k) *
            static_cast<std::size_t>(t.head_dim_v) * sizeof(float);
+}
+
+HcuLaStatus validate_fwd_strided_params(
+    const HcuLaFwdParams* p,
+    std::int64_t q_row_stride_elems,
+    std::int64_t k_row_stride_elems,
+    std::int64_t v_row_stride_elems) noexcept {
+    const HcuLaStatus base_st = validate_fwd_params(p);
+    if (base_st != HCU_LA_STATUS_SUCCESS) {
+        return base_st;
+    }
+    if (q_row_stride_elems < 0 || k_row_stride_elems < 0 || v_row_stride_elems < 0 ||
+        q_row_stride_elems > std::numeric_limits<int>::max() ||
+        k_row_stride_elems > std::numeric_limits<int>::max() ||
+        v_row_stride_elems > std::numeric_limits<int>::max()) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    const HcuLaTopology& t = p->topo;
+    const std::int64_t min_qk = static_cast<std::int64_t>(t.num_query_heads) * t.head_dim_k;
+    const std::int64_t min_v = static_cast<std::int64_t>(t.num_value_heads) * t.head_dim_v;
+    const std::int64_t qs = (q_row_stride_elems == min_qk) ? 0 : q_row_stride_elems;
+    const std::int64_t ks = (k_row_stride_elems == min_qk) ? 0 : k_row_stride_elems;
+    const std::int64_t vs = (v_row_stride_elems == min_v) ? 0 : v_row_stride_elems;
+    if (qs == 0 && ks == 0 && vs == 0) {
+        return HCU_LA_STATUS_SUCCESS;
+    }
+    if ((qs > 0 && qs < min_qk) || (ks > 0 && ks < min_qk) || (vs > 0 && vs < min_v)) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (p->variant != HCU_LA_VARIANT_GDN || t.batch_size != 1 ||
+        ((qs & 7LL) != 0LL) || ((ks & 7LL) != 0LL) || ((vs & 7LL) != 0LL)) {
+        return HCU_LA_STATUS_UNSUPPORTED;
+    }
+    if (t.num_tokens > 0) {
+        const std::uintptr_t align16 =
+            reinterpret_cast<std::uintptr_t>(p->q_ptr) |
+            reinterpret_cast<std::uintptr_t>(p->k_ptr) |
+            reinterpret_cast<std::uintptr_t>(p->v_ptr);
+        if ((align16 & 15u) != 0u) {
+            return HCU_LA_STATUS_UNSUPPORTED;
+        }
+
+        const auto tok = static_cast<std::size_t>(t.num_tokens);
+        const auto kv_tok = tok * static_cast<std::size_t>(t.householder_steps);
+        const auto hv = static_cast<std::size_t>(t.num_value_heads);
+        const auto dk = static_cast<std::size_t>(t.head_dim_k);
+        const auto dv = static_cast<std::size_t>(t.head_dim_v);
+        const auto qs_eff = static_cast<std::size_t>(qs > 0 ? qs : min_qk);
+        const auto ks_eff = static_cast<std::size_t>(ks > 0 ? ks : min_qk);
+        const auto vs_eff = static_cast<std::size_t>(vs > 0 ? vs : min_v);
+
+        std::size_t sq_b = 0, sk_b = 0, sv_b = 0, so_b = 0;
+        if (!strided_span_bytes(tok, qs_eff, static_cast<std::size_t>(min_qk), 2u, &sq_b) ||
+            !strided_span_bytes(kv_tok, ks_eff, static_cast<std::size_t>(min_qk), 2u, &sk_b) ||
+            !strided_span_bytes(kv_tok, vs_eff, static_cast<std::size_t>(min_v), 2u, &sv_b) ||
+            mul3_overflow(tok, hv, dv * 2u, &so_b)) {
+            return HCU_LA_STATUS_INVALID_VALUE;
+        }
+
+        std::vector<MemorySpan> spans;
+        spans.reserve(10);
+        auto push = [&](const void* ptr, std::size_t bytes, bool writable) -> bool {
+            if (ptr == nullptr || bytes == 0) {
+                return true;
+            }
+            MemorySpan s{};
+            if (!make_span(ptr, bytes, writable, &s)) {
+                return false;
+            }
+            spans.push_back(s);
+            return true;
+        };
+
+        const std::size_t fin_elem_sz = (p->flags & HCU_LA_FLAG_FINAL_STATE_BF16) ? 2u : 4u;
+        const std::size_t slot_elems =
+            t.state_slot_stride_elems > 0
+                ? static_cast<std::size_t>(t.state_slot_stride_elems)
+                : (hv * dk * dv);
+        const std::size_t slot_count =
+            t.num_state_slots > 0
+                ? static_cast<std::size_t>(t.num_state_slots)
+                : static_cast<std::size_t>(t.num_sequences);
+        std::size_t fin_b = 0;
+        if (mul3_overflow(slot_count, slot_elems, fin_elem_sz, &fin_b)) {
+            return HCU_LA_STATUS_INVALID_VALUE;
+        }
+
+        if (!push(p->q_ptr, sq_b, false) ||
+            !push(p->k_ptr, sk_b, false) ||
+            !push(p->v_ptr, sv_b, false) ||
+            !push(p->o_ptr, so_b, true) ||
+            !push(p->final_state_ptr, fin_b, true) ||
+            !push(p->workspace_ptr, p->workspace_bytes, true) ||
+            !push(p->cp_h0_ptr, p->cp_h0_bytes, true)) {
+            return HCU_LA_STATUS_INVALID_VALUE;
+        }
+        if (!check_disjoint_writable(spans.data(), spans.size())) {
+            return HCU_LA_STATUS_INVALID_VALUE;
+        }
+    }
+    return HCU_LA_STATUS_SUCCESS;
+}
+
+HcuLaStatus validate_super_decode_params(const HcuLaSuperDecodeParams* p) noexcept {
+    constexpr uint32_t kAllSuperFlags =
+        HCU_LA_SUPER_DECODE_FLAG_CONV_SILU |
+        HCU_LA_SUPER_DECODE_FLAG_USE_QK_L2NORM |
+        HCU_LA_SUPER_DECODE_FLAG_NORM_BEFORE_GATE |
+        HCU_LA_SUPER_DECODE_FLAG_SSM_IS_BF16 |
+        HCU_LA_SUPER_DECODE_FLAG_CONV_STATE_IS_FP32 |
+        HCU_LA_SUPER_DECODE_FLAG_CONV_W_IS_FP32 |
+        HCU_LA_SUPER_DECODE_FLAG_CONV_BIAS_IS_FP32 |
+        HCU_LA_SUPER_DECODE_FLAG_AB_IS_FP32 |
+        HCU_LA_SUPER_DECODE_FLAG_DT_BIAS_IS_FP32 |
+        HCU_LA_SUPER_DECODE_FLAG_NORM_W_IS_FP32 |
+        HCU_LA_SUPER_DECODE_FLAG_NORM_W_SHARED |
+        HCU_LA_SUPER_DECODE_FLAG_IDX_IS_I32 |
+        HCU_LA_SUPER_DECODE_FLAG_SKIP_CONV;
+
+    if (p == nullptr || p->struct_size != sizeof(HcuLaSuperDecodeParams) ||
+        p->abi_version != HCU_LA_ABI_VERSION) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if ((p->flags & ~kAllSuperFlags) != 0u) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (p->variant < HCU_LA_VARIANT_GDN || p->variant > HCU_LA_VARIANT_GDN2) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (p->batch_size < 0 || p->num_query_heads <= 0 || p->num_value_heads <= 0 ||
+        (p->num_value_heads % p->num_query_heads) != 0 || p->num_value_heads > 16384 ||
+        p->num_state_slots < 0 || p->num_xcds < 0) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (!std::isfinite(p->scale) || !std::isfinite(p->l2norm_eps) || p->l2norm_eps < 0.0f ||
+        !std::isfinite(p->rms_eps) || p->rms_eps < 0.0f) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (p->variant != HCU_LA_VARIANT_GDN) {
+        return HCU_LA_STATUS_UNSUPPORTED;
+    }
+    if (p->batch_size == 0) {
+        return HCU_LA_STATUS_SUCCESS;
+    }
+    if (p->q_ptr == nullptr || p->k_ptr == nullptr || p->v_ptr == nullptr ||
+        p->a_ptr == nullptr || p->b_ptr == nullptr || p->a_log_ptr == nullptr ||
+        p->dt_bias_ptr == nullptr || p->ssm_state_ptr == nullptr || p->out_ptr == nullptr) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    const bool skip_conv =
+        (p->flags & HCU_LA_SUPER_DECODE_FLAG_SKIP_CONV) != 0u || (p->conv_state_ptr == nullptr);
+    if (!skip_conv) {
+        if (p->conv_weight_ptr == nullptr || p->conv_width <= 0) {
+            return HCU_LA_STATUS_INVALID_VALUE;
+        }
+        if (p->conv_width < 2 || p->conv_width > 4) {
+            return HCU_LA_STATUS_UNSUPPORTED;
+        }
+        if (p->conv_state_slot_stride_elems <= 0 ||
+            p->conv_state_dim_stride_elems <= 0 ||
+            p->conv_state_tok_stride_elems <= 0 ||
+            p->conv_w_dim_stride_elems <= 0 ||
+            p->conv_w_tok_stride_elems <= 0) {
+            return HCU_LA_STATUS_INVALID_VALUE;
+        }
+    }
+    const std::int64_t min_ssm_slot = static_cast<std::int64_t>(p->num_value_heads) * 16384LL;
+    if (p->ssm_slot_stride_elems < 0 ||
+        (p->ssm_slot_stride_elems > 0 && p->ssm_slot_stride_elems < min_ssm_slot)) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if ((reinterpret_cast<std::uintptr_t>(p->ssm_state_ptr) & 15u) != 0u ||
+        (p->ssm_slot_stride_elems > 0 && ((p->ssm_slot_stride_elems & 7LL) != 0LL))) {
+        return HCU_LA_STATUS_UNSUPPORTED;
+    }
+
+    if (p->q_row_stride_elems < 0 || p->k_row_stride_elems < 0 ||
+        p->v_row_stride_elems < 0 || p->z_row_stride_elems < 0 ||
+        p->a_row_stride_elems < 0 || p->b_row_stride_elems < 0 ||
+        p->out_row_stride_elems < 0) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+
+    const auto b = static_cast<std::size_t>(p->batch_size);
+    const auto hq = static_cast<std::size_t>(p->num_query_heads);
+    const auto hv = static_cast<std::size_t>(p->num_value_heads);
+    const auto slots = static_cast<std::size_t>(p->num_state_slots > 0 ? p->num_state_slots : p->batch_size);
+    const std::size_t ssm_elem = (p->flags & HCU_LA_SUPER_DECODE_FLAG_SSM_IS_BF16) ? 2u : 4u;
+    const std::size_t ab_elem = (p->flags & HCU_LA_SUPER_DECODE_FLAG_AB_IS_FP32) ? 4u : 2u;
+    const std::size_t ssm_slot_elems =
+        p->ssm_slot_stride_elems > 0 ? static_cast<std::size_t>(p->ssm_slot_stride_elems) : (hv * 16384u);
+    const std::size_t q_row_elems =
+        p->q_row_stride_elems > 0 ? static_cast<std::size_t>(p->q_row_stride_elems) : (hq * 128u);
+    const std::size_t k_row_elems =
+        p->k_row_stride_elems > 0 ? static_cast<std::size_t>(p->k_row_stride_elems) : (hq * 128u);
+    const std::size_t v_row_elems =
+        p->v_row_stride_elems > 0 ? static_cast<std::size_t>(p->v_row_stride_elems) : (hv * 128u);
+    const std::size_t z_row_elems =
+        p->z_row_stride_elems > 0 ? static_cast<std::size_t>(p->z_row_stride_elems) : (hv * 128u);
+    const std::size_t a_row_elems =
+        p->a_row_stride_elems > 0 ? static_cast<std::size_t>(p->a_row_stride_elems) : hv;
+    const std::size_t b_row_elems =
+        p->b_row_stride_elems > 0 ? static_cast<std::size_t>(p->b_row_stride_elems) : hv;
+    const std::size_t out_row_elems =
+        p->out_row_stride_elems > 0 ? static_cast<std::size_t>(p->out_row_stride_elems) : (hv * 128u);
+    if (q_row_elems < hq * 128u || k_row_elems < hq * 128u ||
+        v_row_elems < hv * 128u || (p->z_ptr != nullptr && z_row_elems < hv * 128u) ||
+        a_row_elems < hv || b_row_elems < hv || out_row_elems < hv * 128u) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+
+    std::size_t q_b = 0, k_b = 0, v_b = 0, z_b = 0, a_b = 0, b_b = 0;
+    std::size_t ssm_b = 0, out_b = 0;
+    if (!strided_span_bytes(b, q_row_elems, hq * 128u, 2u, &q_b) ||
+        !strided_span_bytes(b, k_row_elems, hq * 128u, 2u, &k_b) ||
+        !strided_span_bytes(b, v_row_elems, hv * 128u, 2u, &v_b) ||
+        (p->z_ptr != nullptr && !strided_span_bytes(b, z_row_elems, hv * 128u, 2u, &z_b)) ||
+        !strided_span_bytes(b, a_row_elems, hv, ab_elem, &a_b) ||
+        !strided_span_bytes(b, b_row_elems, hv, ab_elem, &b_b) ||
+        mul3_overflow(slots, ssm_slot_elems, ssm_elem, &ssm_b) ||
+        !strided_span_bytes(b, out_row_elems, hv * 128u, 2u, &out_b)) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+
+    std::vector<MemorySpan> spans;
+    spans.reserve(14);
+    auto push = [&](const void* ptr, std::size_t bytes, bool writable) -> bool {
+        if (ptr == nullptr || bytes == 0) {
+            return true;
+        }
+        MemorySpan s{};
+        if (!make_span(ptr, bytes, writable, &s)) {
+            return false;
+        }
+        spans.push_back(s);
+        return true;
+    };
+
+    if (!push(p->q_ptr, q_b, false) ||
+        !push(p->k_ptr, k_b, false) ||
+        !push(p->v_ptr, v_b, false) ||
+        !push(p->z_ptr, z_b, false) ||
+        !push(p->a_ptr, a_b, false) ||
+        !push(p->b_ptr, b_b, false) ||
+        !push(p->a_log_ptr, hv * 4u, false) ||
+        !push(p->dt_bias_ptr, hv * ((p->flags & HCU_LA_SUPER_DECODE_FLAG_DT_BIAS_IS_FP32) ? 4u : 2u), false) ||
+        !push(p->ssm_state_ptr, ssm_b, true) ||
+        !push(p->out_ptr, out_b, true)) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (!skip_conv) {
+        const std::size_t cs_elem = (p->flags & HCU_LA_SUPER_DECODE_FLAG_CONV_STATE_IS_FP32) ? 4u : 2u;
+        std::size_t cs_b = 0;
+        if (mul3_overflow(slots, static_cast<std::size_t>(p->conv_state_slot_stride_elems), cs_elem, &cs_b) ||
+            !push(p->conv_state_ptr, cs_b, true)) {
+            return HCU_LA_STATUS_INVALID_VALUE;
+        }
+    }
+    return check_disjoint_writable(spans.data(), spans.size())
+               ? HCU_LA_STATUS_SUCCESS
+               : HCU_LA_STATUS_INVALID_VALUE;
+}
+
+HcuLaStatus validate_rmsnorm_gated_bf16_params(
+    const void* x_ptr,
+    const void* z_ptr,
+    const void* w_ptr,
+    void* y_ptr,
+    std::int64_t num_rows,
+    int num_heads,
+    int head_dim,
+    float eps,
+    std::int64_t x_row_stride_elems,
+    std::int64_t z_row_stride_elems,
+    std::int64_t y_row_stride_elems) noexcept {
+    if (num_rows < 0 || num_heads <= 0 || num_heads > 16384 || head_dim <= 0 ||
+        !std::isfinite(eps) || eps < 0.0f ||
+        x_row_stride_elems < 0 || z_row_stride_elems < 0 || y_row_stride_elems < 0) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (head_dim != 128) {
+        return HCU_LA_STATUS_UNSUPPORTED;
+    }
+    if (num_rows == 0) {
+        return HCU_LA_STATUS_SUCCESS;
+    }
+    if (x_ptr == nullptr || w_ptr == nullptr || y_ptr == nullptr) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    const std::int64_t min_stride = static_cast<std::int64_t>(num_heads) * 128LL;
+    const std::int64_t xs = (x_row_stride_elems > 0) ? x_row_stride_elems : min_stride;
+    const std::int64_t zs = (z_row_stride_elems > 0) ? z_row_stride_elems : min_stride;
+    const std::int64_t ys = (y_row_stride_elems > 0) ? y_row_stride_elems : min_stride;
+    if (xs < min_stride || ys < min_stride || (z_ptr != nullptr && zs < min_stride)) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    const std::uintptr_t align16 =
+        reinterpret_cast<std::uintptr_t>(x_ptr) |
+        reinterpret_cast<std::uintptr_t>(w_ptr) |
+        reinterpret_cast<std::uintptr_t>(y_ptr) |
+        reinterpret_cast<std::uintptr_t>(z_ptr);
+    if ((xs & 7LL) != 0LL || (ys & 7LL) != 0LL || (z_ptr != nullptr && (zs & 7LL) != 0LL) ||
+        (align16 & 15u) != 0u) {
+        return HCU_LA_STATUS_UNSUPPORTED;
+    }
+    MemorySpan spans[4]{};
+    std::size_t n = 0;
+    const auto rows = static_cast<std::size_t>(num_rows);
+    const auto row_w = static_cast<std::size_t>(min_stride);
+    std::size_t xb = 0, yb = 0;
+    if (!strided_span_bytes(rows, static_cast<std::size_t>(xs), row_w, 2u, &xb) ||
+        !strided_span_bytes(rows, static_cast<std::size_t>(ys), row_w, 2u, &yb) ||
+        !make_span(x_ptr, xb, false, &spans[n++]) ||
+        !make_span(w_ptr, 256u, false, &spans[n++]) ||
+        !make_span(y_ptr, yb, true, &spans[n++])) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (z_ptr != nullptr) {
+        std::size_t zb = 0;
+        if (!strided_span_bytes(rows, static_cast<std::size_t>(zs), row_w, 2u, &zb) ||
+            !make_span(z_ptr, zb, false, &spans[n++])) {
+            return HCU_LA_STATUS_INVALID_VALUE;
+        }
+    }
+    return check_disjoint_writable(spans, n) ? HCU_LA_STATUS_SUCCESS : HCU_LA_STATUS_INVALID_VALUE;
+}
+
+HcuLaStatus validate_rmsnorm_gated_quant_fp8_params(
+    const void* x_ptr,
+    const void* z_ptr,
+    const void* w_ptr,
+    void* q_out_ptr,
+    float* scale_out_ptr,
+    std::int64_t num_rows,
+    int num_heads,
+    int head_dim,
+    float eps,
+    std::int64_t x_row_stride_elems,
+    std::int64_t z_row_stride_elems,
+    std::int64_t q_row_stride_elems) noexcept {
+    if (num_rows < 0 || num_heads <= 0 || num_heads > 16384 || head_dim <= 0 ||
+        !std::isfinite(eps) || eps < 0.0f ||
+        x_row_stride_elems < 0 || z_row_stride_elems < 0 || q_row_stride_elems < 0) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (head_dim != 128) {
+        return HCU_LA_STATUS_UNSUPPORTED;
+    }
+    if (num_rows == 0) {
+        return HCU_LA_STATUS_SUCCESS;
+    }
+    if (x_ptr == nullptr || w_ptr == nullptr || q_out_ptr == nullptr || scale_out_ptr == nullptr) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    const std::int64_t min_stride = static_cast<std::int64_t>(num_heads) * 128LL;
+    const std::int64_t xs = (x_row_stride_elems > 0) ? x_row_stride_elems : min_stride;
+    const std::int64_t zs = (z_row_stride_elems > 0) ? z_row_stride_elems : min_stride;
+    const std::int64_t qs = (q_row_stride_elems > 0) ? q_row_stride_elems : min_stride;
+    if (xs < min_stride || qs < min_stride || (z_ptr != nullptr && zs < min_stride)) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    const std::uintptr_t align16 =
+        reinterpret_cast<std::uintptr_t>(x_ptr) |
+        reinterpret_cast<std::uintptr_t>(w_ptr) |
+        reinterpret_cast<std::uintptr_t>(q_out_ptr) |
+        reinterpret_cast<std::uintptr_t>(z_ptr);
+    if ((xs & 7LL) != 0LL || (qs & 15LL) != 0LL || (z_ptr != nullptr && (zs & 7LL) != 0LL) ||
+        (align16 & 15u) != 0u || (reinterpret_cast<std::uintptr_t>(scale_out_ptr) & 3u) != 0u) {
+        return HCU_LA_STATUS_UNSUPPORTED;
+    }
+    MemorySpan spans[5]{};
+    std::size_t n = 0;
+    const auto rows = static_cast<std::size_t>(num_rows);
+    const auto row_w = static_cast<std::size_t>(min_stride);
+    std::size_t xb = 0, qb = 0, sb = 0;
+    if (!strided_span_bytes(rows, static_cast<std::size_t>(xs), row_w, 2u, &xb) ||
+        !strided_span_bytes(rows, static_cast<std::size_t>(qs), row_w, 1u, &qb) ||
+        mul_overflow(rows, 4u, &sb) ||
+        !make_span(x_ptr, xb, false, &spans[n++]) ||
+        !make_span(w_ptr, 256u, false, &spans[n++]) ||
+        !make_span(q_out_ptr, qb, true, &spans[n++]) ||
+        !make_span(scale_out_ptr, sb, true, &spans[n++])) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (z_ptr != nullptr) {
+        std::size_t zb = 0;
+        if (!strided_span_bytes(rows, static_cast<std::size_t>(zs), row_w, 2u, &zb) ||
+            !make_span(z_ptr, zb, false, &spans[n++])) {
+            return HCU_LA_STATUS_INVALID_VALUE;
+        }
+    }
+    return check_disjoint_writable(spans, n) ? HCU_LA_STATUS_SUCCESS : HCU_LA_STATUS_INVALID_VALUE;
+}
+
+HcuLaStatus validate_qk_l2norm_fwd_params(
+    const void* q_ptr,
+    const void* k_ptr,
+    void* q_norm_ptr,
+    void* k_norm_ptr,
+    float* q_rstd_ptr,
+    float* k_rstd_ptr,
+    std::int64_t num_rows,
+    int num_query_heads,
+    float eps) noexcept {
+    if (num_rows < 0 || num_query_heads <= 0 || num_query_heads > 16384 ||
+        !std::isfinite(eps) || eps < 0.0f) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (num_rows == 0) {
+        return HCU_LA_STATUS_SUCCESS;
+    }
+    if (q_ptr == nullptr || k_ptr == nullptr || q_norm_ptr == nullptr || k_norm_ptr == nullptr) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    const std::uintptr_t align4 =
+        reinterpret_cast<std::uintptr_t>(q_ptr) |
+        reinterpret_cast<std::uintptr_t>(k_ptr) |
+        reinterpret_cast<std::uintptr_t>(q_norm_ptr) |
+        reinterpret_cast<std::uintptr_t>(k_norm_ptr) |
+        reinterpret_cast<std::uintptr_t>(q_rstd_ptr) |
+        reinterpret_cast<std::uintptr_t>(k_rstd_ptr);
+    if ((align4 & 3u) != 0u) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    const auto rows = static_cast<std::size_t>(num_rows);
+    const auto hq = static_cast<std::size_t>(num_query_heads);
+    std::size_t qk_b = 0, rstd_b = 0;
+    if (mul3_overflow(rows, hq, 256u, &qk_b) || mul3_overflow(rows, hq, 4u, &rstd_b)) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    MemorySpan spans[6]{};
+    std::size_t n = 0;
+    if (!make_span(q_ptr, qk_b, false, &spans[n++]) ||
+        !make_span(k_ptr, qk_b, false, &spans[n++]) ||
+        !make_span(q_norm_ptr, qk_b, true, &spans[n++]) ||
+        !make_span(k_norm_ptr, qk_b, true, &spans[n++])) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (q_rstd_ptr != nullptr && !make_span(q_rstd_ptr, rstd_b, true, &spans[n++])) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (k_rstd_ptr != nullptr && !make_span(k_rstd_ptr, rstd_b, true, &spans[n++])) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    return check_disjoint_writable(spans, n) ? HCU_LA_STATUS_SUCCESS : HCU_LA_STATUS_INVALID_VALUE;
+}
+
+HcuLaStatus validate_qk_l2norm_bwd_params(
+    const void* q_norm_ptr,
+    const void* k_norm_ptr,
+    const float* q_rstd_ptr,
+    const float* k_rstd_ptr,
+    const void* dq_norm_ptr,
+    const void* dk_norm_ptr,
+    void* dq_ptr,
+    void* dk_ptr,
+    std::int64_t num_rows,
+    int num_query_heads) noexcept {
+    if (num_rows < 0 || num_query_heads <= 0 || num_query_heads > 16384) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    if (num_rows == 0) {
+        return HCU_LA_STATUS_SUCCESS;
+    }
+    if (q_norm_ptr == nullptr || k_norm_ptr == nullptr || q_rstd_ptr == nullptr ||
+        k_rstd_ptr == nullptr || dq_norm_ptr == nullptr || dk_norm_ptr == nullptr ||
+        dq_ptr == nullptr || dk_ptr == nullptr) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    const std::uintptr_t align4 =
+        reinterpret_cast<std::uintptr_t>(q_norm_ptr) |
+        reinterpret_cast<std::uintptr_t>(k_norm_ptr) |
+        reinterpret_cast<std::uintptr_t>(q_rstd_ptr) |
+        reinterpret_cast<std::uintptr_t>(k_rstd_ptr) |
+        reinterpret_cast<std::uintptr_t>(dq_norm_ptr) |
+        reinterpret_cast<std::uintptr_t>(dk_norm_ptr) |
+        reinterpret_cast<std::uintptr_t>(dq_ptr) |
+        reinterpret_cast<std::uintptr_t>(dk_ptr);
+    if ((align4 & 3u) != 0u) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    const auto rows = static_cast<std::size_t>(num_rows);
+    const auto hq = static_cast<std::size_t>(num_query_heads);
+    std::size_t qk_b = 0, rstd_b = 0;
+    if (mul3_overflow(rows, hq, 256u, &qk_b) || mul3_overflow(rows, hq, 4u, &rstd_b)) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    MemorySpan spans[8]{};
+    std::size_t n = 0;
+    if (!make_span(q_norm_ptr, qk_b, false, &spans[n++]) ||
+        !make_span(k_norm_ptr, qk_b, false, &spans[n++]) ||
+        !make_span(q_rstd_ptr, rstd_b, false, &spans[n++]) ||
+        !make_span(k_rstd_ptr, rstd_b, false, &spans[n++]) ||
+        !make_span(dq_norm_ptr, qk_b, false, &spans[n++]) ||
+        !make_span(dk_norm_ptr, qk_b, false, &spans[n++]) ||
+        !make_span(dq_ptr, qk_b, true, &spans[n++]) ||
+        !make_span(dk_ptr, qk_b, true, &spans[n++])) {
+        return HCU_LA_STATUS_INVALID_VALUE;
+    }
+    return check_disjoint_writable(spans, n) ? HCU_LA_STATUS_SUCCESS : HCU_LA_STATUS_INVALID_VALUE;
 }
 
 }  // namespace hcu_la::common

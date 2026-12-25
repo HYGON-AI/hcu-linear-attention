@@ -30,8 +30,8 @@ namespace {
 
 constexpr int kK = 128;
 constexpr int kV = 128;
-constexpr std::size_t kHeadElems = static_cast<std::size_t>(kK) * static_cast<std::size_t>(kV);
-constexpr double kLog2E = 1.44269504088896340736;
+[[maybe_unused]] constexpr std::size_t kHeadElems = static_cast<std::size_t>(kK) * static_cast<std::size_t>(kV);
+[[maybe_unused]] constexpr double kLog2E = 1.44269504088896340736;
 constexpr double kInvSqrt128 = 0.08838834764831844299;
 
 // ============================================================================

@@ -12,7 +12,38 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-import pytest
+try:
+    import pytest
+except ImportError:
+    import contextlib as _contextlib
+    import unittest as _unittest
+
+    class _MarkShim:
+        @staticmethod
+        def skipif(cond, reason=""):
+            return _unittest.skipIf(cond, reason)
+
+        @staticmethod
+        def parametrize(*_args, **_kwargs):
+            return _unittest.skip("pytest is required for parametrized tests")
+
+    class _PytestShim:
+        mark = _MarkShim()
+
+        @staticmethod
+        def skip(reason=""):
+            raise _unittest.SkipTest(reason)
+
+        @staticmethod
+        @_contextlib.contextmanager
+        def raises(exc_type):
+            try:
+                yield
+            except exc_type:
+                return
+            raise AssertionError(f"Expected {exc_type}")
+
+    pytest = _PytestShim()  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_ROOT = REPO_ROOT / "python"

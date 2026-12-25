@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Reproducible cold & steady-state Roofline benchmark + Triton comparison for FlashQLA gfx938/gfx936.
+"""Reproducible cold & steady-state Roofline benchmark + Triton comparison for HCU GDN gfx938/gfx936.
 
 Supports two execution backends:
   - `torch` (default when PyTorch+HIP loads): empirical STREAM Copy + BF16 GEMM Roofline,
-    FlashQLA Python wrapper (`decode_paged`, `super_decode`, `rmsnorm_gated`, `prefill`, `bwd`),
+    `hcu_linear_attn` Python package (`decode`, `super_decode`, `rmsnorm_gated`, `chunk_gated_delta_rule`, `bwd_op`),
     plus fair Triton 3.2.0 Decode & Chunk-32 Prefill reference comparison (`--compare-triton`).
   - `hip_ctypes` (auto-fallback when PyTorch is absent/unavailable):
-    pure-ctypes HIP runtime + `libflash_qla.so` execution with 64 MiB L2 flush,
+    pure-ctypes HIP runtime + `libhcu_linear_attn.so` execution with 64 MiB L2 flush,
     empirical D2D `hipMemcpyAsync` HBM BW calibration, and full Decode BF16/FP32 +
     4-in-1 Super Decode + RMSNormGated + Prefill + BWD coverage.
 """
@@ -30,10 +30,10 @@ import sys
 import time
 from typing import Any, Callable
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "python"))
-sys.path.insert(0, str(REPO_ROOT / "tests" / "compat" / "gdn" / "fwd"))
-sys.path.insert(0, str(REPO_ROOT / "tests" / "compat" / "gdn" / "bwd"))
+sys.path.insert(0, str(REPO_ROOT / "tests" / "gdn" / "fwd"))
+sys.path.insert(0, str(REPO_ROOT / "tests" / "gdn" / "bwd"))
 
 import bwd_useful_ledger  # noqa: E402
 import fwd_useful_ledger  # noqa: E402
@@ -1709,7 +1709,7 @@ def _try_get_triton_bwd(torch_mod: Any):
 
 def bench_decode_suite_torch(
     torch_mod: Any,
-    flash_qla: Any,
+    hcu_la: Any,
     roofline: dict[str, Any],
     *,
     batches: list[int],
@@ -1726,6 +1726,7 @@ def bench_decode_suite_torch(
     triton_fn = _try_build_triton_decode_kernel() if compare_triton else None
     scale = 1.0 / math.sqrt(128.0)
     peak_bw = float(roofline["roofline_bw_gbs"])
+    adapter = hcu_la.HybridLinearAttnAdapter("gdn", state_v_first=True, use_qk_l2norm=True, scale=scale)
 
     for sd_name in state_dtypes:
         sd_dtype = torch_mod.bfloat16 if sd_name == "bf16" else torch_mod.float32
@@ -1740,15 +1741,12 @@ def bench_decode_suite_torch(
             state = torch_mod.randn((num_slots, hv, 128, 128), dtype=sd_dtype, device="cuda") * 0.01
             idx = torch_mod.arange(B, dtype=torch_mod.int32, device="cuda")
 
-            def _call_flash() -> Any:
-                return flash_qla.decode_paged(
-                    q, k, v, state, g=g, beta=beta, cache_indices=idx,
-                    scale=scale, state_v_first=True, use_qk_l2norm=True, inplace_state=True,
-                )
+            def _call_hcu() -> Any:
+                return adapter.decode(q, k, v, g, beta, ssm_states=state, cache_indices=idx)
 
             try:
                 timings = _measure_gpu_ms(
-                    torch_mod, _call_flash, mode=mode, warmup=warmup, iters=iters, flusher=flusher
+                    torch_mod, _call_hcu, mode=mode, warmup=warmup, iters=iters, flusher=flusher
                 )
             except Exception as exc:
                 rows.append({"suite": "decode_paged", "shape": f"B={B},Hq={hq},Hv={hv},{sd_name}", "status": f"ERROR: {exc}"})
@@ -1799,7 +1797,7 @@ def bench_decode_suite_torch(
 
 def bench_super_decode_suite_torch(
     torch_mod: Any,
-    flash_qla: Any,
+    hcu_la: Any,
     roofline: dict[str, Any],
     *,
     batches: list[int],
@@ -1838,7 +1836,7 @@ def bench_super_decode_suite_torch(
         tr_rel_l2_ssm = None
         if tr_4op is not None and verify_triton:
             cs_f, ssm_f = conv_state0.clone(), ssm_states0.clone()
-            y_f = flash_qla.super_decode(
+            y_f = hcu_la.super_decode(
                 ssm_states=ssm_f, a_log=a_log, dt_bias=dt_bias,
                 conv_state=cs_f, conv_weight=conv_weight, conv_bias=conv_bias,
                 norm_weight=norm_weight, cache_indices=cache_indices, qkvzba=qkvzba,
@@ -1862,7 +1860,7 @@ def bench_super_decode_suite_torch(
         ssm_states = ssm_states0.clone()
 
         def _call_super() -> Any:
-            return flash_qla.super_decode(
+            return hcu_la.super_decode(
                 ssm_states=ssm_states, a_log=a_log, dt_bias=dt_bias,
                 conv_state=conv_state, conv_weight=conv_weight, conv_bias=conv_bias,
                 norm_weight=norm_weight, cache_indices=cache_indices, qkvzba=qkvzba,
@@ -1926,7 +1924,7 @@ def bench_super_decode_suite_torch(
 
 def bench_rmsnorm_suite_torch(
     torch_mod: Any,
-    flash_qla: Any,
+    hcu_la: Any,
     roofline: dict[str, Any],
     *,
     mode: str,
@@ -1945,7 +1943,7 @@ def bench_rmsnorm_suite_torch(
         try:
             timings = _measure_gpu_ms(
                 torch_mod,
-                lambda: flash_qla.rmsnorm_gated(x, w, z, norm_before_gate=True, out=out),
+                lambda: hcu_la.rmsnorm_gated(x, w, z, norm_before_gate=True, out=out),
                 mode=mode, warmup=warmup, iters=iters, flusher=flusher,
             )
         except Exception as exc:
@@ -1971,7 +1969,7 @@ def bench_rmsnorm_suite_torch(
 
 def bench_prefill_suite_torch(
     torch_mod: Any,
-    flash_qla: Any,
+    hcu_la: Any,
     roofline: dict[str, Any],
     *,
     shapes: list[tuple[int, int, int, int]],
@@ -1999,15 +1997,17 @@ def bench_prefill_suite_torch(
             g = -torch_mod.rand((B, T, hv), dtype=torch_mod.float32, device="cuda") * 0.05
             beta = torch_mod.sigmoid(torch_mod.randn((B, T, hv), dtype=torch_mod.float32, device="cuda"))
             h0 = torch_mod.randn((B, hv, 128, 128), dtype=sd_dtype, device="cuda") * 0.01
-            ht = torch_mod.empty_like(h0)
-            out = torch_mod.empty((B, T, hv, 128), dtype=torch_mod.bfloat16, device="cuda")
+            last_res: dict[str, Any] = {}
 
             def _call_prefill() -> Any:
-                return flash_qla.fwd(
+                o_t, ht_t = hcu_la.chunk_gated_delta_rule(
                     q, k, v, g, beta, scale=scale, initial_state=h0,
-                    output_final_state=True, final_state_out=ht, out=out,
-                    state_v_first=True, use_qk_l2norm=True, auto_cp=1,
+                    output_final_state=True, state_v_first=True,
+                    use_qk_l2norm=True, auto_cp=True,
                 )
+                last_res["o"] = o_t
+                last_res["ht"] = ht_t
+                return o_t, ht_t
 
             try:
                 timings = _measure_gpu_ms(
@@ -2065,6 +2065,8 @@ def bench_prefill_suite_torch(
                                 state_v_first=True, use_qk_l2norm=True,
                             )
                     if verify_triton:
+                        out = last_res["o"]
+                        ht = last_res["ht"]
                         tr_o, tr_ht = _call_tr()
                         diff_o = float(torch_mod.linalg.norm((out.float() - tr_o.float()).reshape(-1))) / max(
                             float(torch_mod.linalg.norm(out.float().reshape(-1))), 1e-12
@@ -2092,7 +2094,7 @@ def bench_prefill_suite_torch(
 
 def bench_bwd_suite_torch(
     torch_mod: Any,
-    flash_qla: Any,
+    hcu_la: Any,
     roofline: dict[str, Any],
     *,
     shapes: list[tuple[int, int, int, int]],
@@ -2108,6 +2110,7 @@ def bench_bwd_suite_torch(
     peak_bw = float(roofline["roofline_bw_gbs"])
     scale = 1.0 / math.sqrt(128.0)
     tr_kind, tr_bwd = _try_get_triton_bwd(torch_mod) if compare_triton else (None, None)
+    bwd_flags = int(hcu_la.HcuLaFlags.STATE_V_FIRST | hcu_la.HcuLaFlags.AUTO_CP)
 
     for B, T, hq, hv in shapes:
         q = torch_mod.randn((B, T, hq, 128), dtype=torch_mod.bfloat16, device="cuda") * 0.1
@@ -2119,11 +2122,17 @@ def bench_bwd_suite_torch(
         h0 = torch_mod.randn((B, hv, 128, 128), dtype=torch_mod.float32, device="cuda") * 0.01
         dht = torch_mod.randn((B, hv, 128, 128), dtype=torch_mod.float32, device="cuda") * 0.01
 
-        def _call_bwd() -> Any:
-            return flash_qla.bwd(
-                q, k, v, g, beta, dout, scale=scale, initial_state=h0, dht=dht,
-                state_v_first=True, use_qk_l2norm=False, auto_cp=1,
+        def _call_bwd() -> dict[str, Any]:
+            dq, dk, dv, dg, dbeta, _dw, _dz, _dd, dh0 = hcu_la.bwd_op(
+                q, k, v, g, beta, None, dout, h0, dht,
+                None, None, None, None, None, None,
+                None, None, None, None, None, None,
+                int(hcu_la.HcuLaVariant.GDN),
+                int(hcu_la.HcuLaCkptMode.NONE_RECOMPUTE),
+                bwd_flags,
+                scale,
             )
+            return {"dq": dq, "dk": dk, "dv": dv, "dg": dg, "dbeta": dbeta, "dh0": dh0}
 
         try:
             timings = _measure_gpu_ms(
@@ -2288,7 +2297,7 @@ def _try_get_triton_packed_varlen_varlen(torch_mod: Any) -> tuple[str | None, An
 
 def bench_packed_varlen_suite_torch(
     torch_mod: Any,
-    flash_qla: Any,
+    hcu_la: Any,
     roofline: dict[str, Any],
     *,
     cases: list[dict[str, Any]],
@@ -2306,6 +2315,8 @@ def bench_packed_varlen_suite_torch(
     peak_bw = float(roofline["roofline_bw_gbs"])
     scale = 1.0 / math.sqrt(128.0)
     tr_kind, tr_pair = _try_get_triton_packed_varlen_varlen(torch_mod) if compare_triton else (None, None)
+    lib = hcu_la.get_library()
+    auto_cp_flag = int(hcu_la.HcuLaFlags.AUTO_CP)
 
     for case in cases:
         cid = case["id"]
@@ -2332,24 +2343,36 @@ def bench_packed_varlen_suite_torch(
         ).contiguous()
         beta = torch_mod.sigmoid(torch_mod.randn((1, T, hv), dtype=torch_mod.float32, device="cuda")).contiguous()
         dout = (torch_mod.randn((1, T, hv, 128), dtype=torch_mod.bfloat16, device="cuda") * 0.25).contiguous()
-        out = torch_mod.empty((1, T, hv, 128), dtype=torch_mod.bfloat16, device="cuda")
 
-        chunk_offsets, total_chunks = flash_qla.prepare_varlen_chunk_offsets(cu_i64, T)
+        co_tuple, total_chunks = lib.prepare_varlen_chunk_offsets(cu_list, T)
+        chunk_offsets = torch_mod.tensor(co_tuple, dtype=torch_mod.int64, device="cuda")
+        last_fwd: dict[str, Any] = {}
 
         def _call_fwd():
-            return flash_qla.fwd(
+            o_t, _ = hcu_la.chunk_gated_delta_rule(
                 q, k, v, g, beta, scale=scale, initial_state=None,
-                output_final_state=False, out=out, state_v_first=False,
+                output_final_state=False, state_v_first=False,
                 use_qk_l2norm=False, cu_seqlens=cu_i64,
-                chunk_offsets=chunk_offsets, total_chunks=total_chunks, auto_cp=1,
+                chunk_offsets=chunk_offsets, host_cu_seqlens=cu_list, auto_cp=True,
             )
+            last_fwd["o"] = o_t
+            return o_t
 
         def _call_bwd():
-            return flash_qla.bwd(
-                q, k, v, g, beta, dout, scale=scale, initial_state=None, dht=None,
-                state_v_first=False, use_qk_l2norm=False, cu_seqlens=cu_i64,
-                chunk_offsets=chunk_offsets, total_chunks=total_chunks, auto_cp=1,
+            dq, dk, dv, dg, dbeta, _dw, _dz, _dd, _dh0 = hcu_la.bwd_op(
+                q, k, v, g, beta, None, dout, None, None,
+                None, None, None, None, cu_i64, chunk_offsets,
+                None, None, None, None, None, None,
+                int(hcu_la.HcuLaVariant.GDN),
+                int(hcu_la.HcuLaCkptMode.NONE_RECOMPUTE),
+                auto_cp_flag,
+                scale,
+                is_varlen=True,
+                num_sequences=N,
+                total_chunks=total_chunks,
+                host_cu_seqlens=cu_list,
             )
+            return {"dq": dq, "dk": dk, "dv": dv, "dg": dg, "dbeta": dbeta}
 
         fwd_ms = 0.0
         tr_fwd_ms = 0.0
@@ -2386,7 +2409,7 @@ def bench_packed_varlen_suite_torch(
                     def _call_tr_fwd():
                         return tr_fwd_fn(q, k, v, g, beta, cu_i32, doc_order, scale, many_docs)
                     if verify_triton:
-                        _call_fwd()
+                        out = _call_fwd()
                         tr_o = _call_tr_fwd()
                         row_fwd["triton_rel_l2_o"] = round(
                             float(torch_mod.linalg.norm((out.float() - tr_o.float()).reshape(-1)))
@@ -2486,7 +2509,7 @@ def bench_packed_varlen_suite_torch(
 
 def bench_autograd_suite_torch(
     torch_mod: Any,
-    flash_qla: Any,
+    hcu_la: Any,
     roofline: dict[str, Any],
     *,
     cases: list[dict[str, Any]],
@@ -2497,7 +2520,7 @@ def bench_autograd_suite_torch(
     iters: int,
     flusher: L2Flusher | None,
 ) -> list[dict[str, Any]]:
-    """Benchmark real PyTorch autograd `flash_qla.chunk_gated_delta_rule` FWD+BWD + activation VRAM."""
+    """Benchmark real PyTorch autograd `hcu_linear_attn.chunk_gated_delta_rule` FWD+BWD + activation VRAM."""
     rows: list[dict[str, Any]] = []
     scale = 1.0 / math.sqrt(128.0)
 
@@ -2526,9 +2549,10 @@ def bench_autograd_suite_torch(
         beta = b_base.detach().clone().requires_grad_(True)
 
         def _call_autograd() -> Any:
-            y, _ = flash_qla.chunk_gated_delta_rule(
+            y, _ = hcu_la.chunk_gated_delta_rule(
                 q, k, v, g=g, beta=beta, scale=scale, initial_state=None,
-                output_final_state=False, cu_seqlens=cu_i64, use_qk_l2norm_in_kernel=False,
+                output_final_state=False, cu_seqlens=cu_i64, host_cu_seqlens=cu_list,
+                use_qk_l2norm_in_kernel=False, auto_cp=True,
             )
             return torch_mod.autograd.grad(y, (q, k, v, g, beta), dout)
 
@@ -2536,9 +2560,10 @@ def bench_autograd_suite_torch(
             # Verify saved activation memory delta (catches accidental 1.90 GB/layer save_h=True regression)
             torch_mod.cuda.synchronize()
             mem_before = int(torch_mod.cuda.memory_allocated())
-            y_chk, _ = flash_qla.chunk_gated_delta_rule(
+            y_chk, _ = hcu_la.chunk_gated_delta_rule(
                 q, k, v, g=g, beta=beta, scale=scale, initial_state=None,
-                output_final_state=False, cu_seqlens=cu_i64, use_qk_l2norm_in_kernel=False,
+                output_final_state=False, cu_seqlens=cu_i64, host_cu_seqlens=cu_list,
+                use_qk_l2norm_in_kernel=False, auto_cp=True,
             )
             torch_mod.cuda.synchronize()
             saved_mib = (int(torch_mod.cuda.memory_allocated()) - mem_before) / (1024.0 * 1024.0)
@@ -2721,7 +2746,7 @@ class HipCtypesRuntime:
                 self._chk(self.hip.hipEventRecord(ev0, None), "hipEventRecord")
                 st = fn()
                 if st != 0:
-                    raise RuntimeError(f"FlashQLA C API status={st}")
+                    raise RuntimeError(f"HCU Linear Attention C11 API status={st}")
                 self._chk(self.hip.hipEventRecord(ev1, None), "hipEventRecord")
                 self._chk(self.hip.hipEventSynchronize(ev1), "hipEventSynchronize")
                 ms = ctypes.c_float(0.0)
@@ -2732,7 +2757,7 @@ class HipCtypesRuntime:
                 for _ in range(warmup):
                     st = fn()
                     if st != 0:
-                        raise RuntimeError(f"FlashQLA C API status={st}")
+                        raise RuntimeError(f"HCU Linear Attention C11 API status={st}")
                 self.sync()
                 samples: list[float] = []
                 for _ in range(iters):
@@ -2741,7 +2766,7 @@ class HipCtypesRuntime:
                     self._chk(self.hip.hipEventRecord(ev0, None), "hipEventRecord")
                     st = fn()
                     if st != 0:
-                        raise RuntimeError(f"FlashQLA C API status={st}")
+                        raise RuntimeError(f"HCU Linear Attention C11 API status={st}")
                     self._chk(self.hip.hipEventRecord(ev1, None), "hipEventRecord")
                     self._chk(self.hip.hipEventSynchronize(ev1), "hipEventSynchronize")
                     ms = ctypes.c_float(0.0)
@@ -2763,18 +2788,11 @@ def run_hip_ctypes_benchmarks(
     requested: set[str],
     state_dtypes: list[str],
 ) -> tuple[dict[str, Any], list[dict[str, Any]], Path | None, str]:
-    from flash_qla._capi import (  # noqa: E402
-        FLASH_QLA_FWD_STATE_FLAG_HT_BF16,
-        FLASH_QLA_FWD_STATE_FLAG_INIT_BF16,
-        FLASH_QLA_SUPER_DECODE_FLAG_CONV_SILU,
-        FLASH_QLA_SUPER_DECODE_FLAG_IDX_IS_I32,
-        FLASH_QLA_SUPER_DECODE_FLAG_NORM_BEFORE_GATE,
-        FLASH_QLA_SUPER_DECODE_FLAG_NORM_W_SHARED,
-        FLASH_QLA_SUPER_DECODE_FLAG_SSM_IS_BF16,
-        FLASH_QLA_SUPER_DECODE_FLAG_USE_QK_L2NORM,
-        FlashQlaBwdParams,
-        FlashQlaDecodePagedParams,
-        FlashQlaSuperDecodeParams,
+    from hcu_linear_attn._c_api import (  # noqa: E402
+        HcuLaCkptMode,
+        HcuLaFlags,
+        HcuLaSuperDecodeFlags,
+        HcuLaVariant,
         get_library_path,
         load_library,
     )
@@ -2820,13 +2838,13 @@ def run_hip_ctypes_benchmarks(
     }
 
     rows: list[dict[str, Any]] = []
-    need_flash = bool(requested - {"calibrate"})
-    if not need_flash:
+    need_lib = bool(requested - {"calibrate"})
+    if not need_lib:
         return roofline, rows, None, "none"
 
-    lib_path = Path(get_library_path()).resolve()
+    lib_path = get_library_path().resolve()
     bin_sha = _file_sha256(lib_path) if lib_path.is_file() else "none"
-    lib = load_library()
+    lib = load_library(lib_path)
 
     l2_bytes = 64 * 1024 * 1024
     l2_buf = 0 if args.no_flush_l2 else rt.malloc(l2_bytes, zero=True)
@@ -2834,7 +2852,7 @@ def run_hip_ctypes_benchmarks(
     hq, hv = args.hq, args.hv
 
     try:
-        # 1. Decode Paged (BF16 / FP32)
+        # 1. Decode Paged (BF16 / FP32) via unified hcu_la_recurrent_run
         if "decode" in requested:
             for sd_name in state_dtypes:
                 sd_bytes = 2 if sd_name == "bf16" else 4
@@ -2854,31 +2872,38 @@ def run_hip_ctypes_benchmarks(
                     rt.memcpy_h2d(d_idx, host_idx, B * 4)
                     rt.sync()
 
-                    p = FlashQlaDecodePagedParams()
-                    lib.flash_qla_decode_paged_params_init(ctypes.byref(p))
-                    p.base.base.q_ptr = d_q
-                    p.base.base.k_ptr = d_k
-                    p.base.base.v_ptr = d_v
-                    p.base.base.raw_g_ptr = d_g
-                    p.base.base.beta_ptr = d_b
-                    p.base.base.state_ptr = d_s
-                    p.base.base.o_ptr = d_o
-                    p.base.base.new_state_ptr = d_s
-                    p.base.base.batch_size = B
-                    p.base.base.num_query_heads = hq
-                    p.base.base.num_value_heads = hv
-                    p.base.base.state_v_first = 1
-                    p.base.base.scale = scale
-                    p.base.use_qk_l2norm = 1
-                    p.base.l2norm_eps = 1e-6
-                    p.state_indices_ptr = d_idx
-                    p.state_indices_is_i32 = 1
-                    p.state_is_bf16 = 1 if sd_name == "bf16" else 0
+                    p = lib.recurrent_params_init()
+                    p.variant = int(HcuLaVariant.GDN)
+                    dec_flags = int(
+                        HcuLaFlags.STATE_V_FIRST
+                        | HcuLaFlags.USE_QK_L2NORM
+                        | HcuLaFlags.PAGED_INIT_STATE
+                        | HcuLaFlags.PAGED_FINAL_STATE
+                    )
+                    if sd_name == "bf16":
+                        dec_flags |= int(HcuLaFlags.INIT_STATE_BF16 | HcuLaFlags.FINAL_STATE_BF16)
+                    p.flags = dec_flags
+                    p.batch_size = B
+                    p.query_tokens_per_seq = 1
+                    p.num_query_heads = hq
+                    p.num_value_heads = hv
+                    p.commit_final_to_pool = 1
                     p.num_state_slots = num_slots
+                    p.fusion.scale = scale
+                    p.fusion.l2norm_eps = 1e-6
+                    p.d_cache_indices = d_idx
+                    p.q_ptr = d_q
+                    p.k_ptr = d_k
+                    p.v_ptr = d_v
+                    p.decay_g_ptr = d_g
+                    p.beta_ptr = d_b
+                    p.state_in_ptr = d_s
+                    p.state_out_ptr = d_s
+                    p.o_ptr = d_o
 
                     try:
                         timings = rt.measure_ms(
-                            lambda: int(lib.flash_qla_decode_paged(ctypes.byref(p), None)),
+                            lambda: int(lib.recurrent_run(p, 0)),
                             mode=args.mode, warmup=args.warmup, iters=args.iters, l2_buf=l2_buf, l2_bytes=l2_bytes,
                         )
                         min_bytes = (
@@ -2904,7 +2929,7 @@ def run_hip_ctypes_benchmarks(
                         for ptr in (d_q, d_k, d_v, d_o, d_g, d_b, d_s, d_idx):
                             rt.free(ptr)
 
-        # 2. 4-in-1 Super Decode (BF16 V-first)
+        # 2. 4-in-1 Super Decode (BF16 V-first) via unified hcu_la_super_decode_run
         if "super_decode" in requested:
             conv_dim = 2 * hq * 128 + hv * 128
             conv_w = 4
@@ -2927,8 +2952,8 @@ def run_hip_ctypes_benchmarks(
 
                 q_dim = hq * 128
                 v_dim = hv * 128
-                sp = FlashQlaSuperDecodeParams()
-                lib.flash_qla_super_decode_params_init(ctypes.byref(sp))
+                sp = lib.super_decode_params_init()
+                sp.variant = int(HcuLaVariant.GDN)
                 sp.q_ptr = d_qkvzba
                 sp.k_ptr = d_qkvzba + q_dim * 2
                 sp.v_ptr = d_qkvzba + 2 * q_dim * 2
@@ -2962,13 +2987,13 @@ def run_hip_ctypes_benchmarks(
                 sp.num_value_heads = hv
                 sp.num_state_slots = num_slots
                 sp.conv_width = conv_w
-                sp.flags = (
-                    FLASH_QLA_SUPER_DECODE_FLAG_CONV_SILU
-                    | FLASH_QLA_SUPER_DECODE_FLAG_USE_QK_L2NORM
-                    | FLASH_QLA_SUPER_DECODE_FLAG_NORM_BEFORE_GATE
-                    | FLASH_QLA_SUPER_DECODE_FLAG_SSM_IS_BF16
-                    | FLASH_QLA_SUPER_DECODE_FLAG_NORM_W_SHARED
-                    | FLASH_QLA_SUPER_DECODE_FLAG_IDX_IS_I32
+                sp.flags = int(
+                    HcuLaSuperDecodeFlags.CONV_SILU
+                    | HcuLaSuperDecodeFlags.USE_QK_L2NORM
+                    | HcuLaSuperDecodeFlags.NORM_BEFORE_GATE
+                    | HcuLaSuperDecodeFlags.SSM_IS_BF16
+                    | HcuLaSuperDecodeFlags.NORM_W_SHARED
+                    | HcuLaSuperDecodeFlags.IDX_IS_I32
                 )
                 sp.scale = scale
                 sp.l2norm_eps = 1e-6
@@ -2976,7 +3001,7 @@ def run_hip_ctypes_benchmarks(
 
                 try:
                     timings = rt.measure_ms(
-                        lambda: int(lib.flash_qla_super_decode(ctypes.byref(sp), None)),
+                        lambda: int(lib.super_decode_run(sp, 0)),
                         mode=args.mode, warmup=args.warmup, iters=args.iters, l2_buf=l2_buf, l2_bytes=l2_bytes,
                     )
                     min_bytes = (
@@ -3003,7 +3028,7 @@ def run_hip_ctypes_benchmarks(
                     for ptr in (d_qkvzba, d_alog, d_dt, d_cs, d_cw, d_cb, d_ssm, d_nw, d_out, d_idx):
                         rt.free(ptr)
 
-        # 3. RMSNormGated BF16
+        # 3. RMSNormGated BF16 via unified hcu_la_rmsnorm_gated_bf16
         if "rmsnorm" in requested:
             for M in (1, 16, 64, 4096):
                 d_x = rt.malloc(M * hv * 128 * 2)
@@ -3014,9 +3039,9 @@ def run_hip_ctypes_benchmarks(
                 try:
                     timings = rt.measure_ms(
                         lambda: int(
-                            lib.flash_qla_rmsnorm_gated_bf16(
+                            lib.rmsnorm_gated_bf16(
                                 d_x, d_z, d_w, d_y, M, hv, 128, 0, 1, 1, 1e-6,
-                                hv * 128, hv * 128, hv * 128, None,
+                                hv * 128, hv * 128, hv * 128, 0,
                             )
                         ),
                         mode=args.mode, warmup=args.warmup, iters=args.iters, l2_buf=l2_buf, l2_bytes=l2_bytes,
@@ -3036,7 +3061,7 @@ def run_hip_ctypes_benchmarks(
                     for ptr in (d_x, d_z, d_w, d_y):
                         rt.free(ptr)
 
-        # 4. Prefill (flash_qla_fwd_paged_auto)
+        # 4. Prefill via unified hcu_la_fwd_run
         if "prefill" in requested:
             prefill_shapes = (
                 _parse_shape_specs(args.prefill_shapes, hq, hv)
@@ -3045,7 +3070,7 @@ def run_hip_ctypes_benchmarks(
             )
             for sd_name in state_dtypes:
                 sd_bytes = 2 if sd_name == "bf16" else 4
-                flags = (FLASH_QLA_FWD_STATE_FLAG_INIT_BF16 | FLASH_QLA_FWD_STATE_FLAG_HT_BF16) if sd_name == "bf16" else 0
+                state_flags = int(HcuLaFlags.INIT_STATE_BF16 | HcuLaFlags.FINAL_STATE_BF16) if sd_name == "bf16" else 0
                 for B, T, s_hq, s_hv in prefill_shapes:
                     nc_tot = B * ((T + 31) // 32)
                     d_q = rt.malloc(B * T * s_hq * 128 * 2)
@@ -3058,15 +3083,30 @@ def run_hip_ctypes_benchmarks(
                     rt.fill_f32(d_b, B * T * s_hv, 0.5)
                     d_h0 = rt.malloc(B * s_hv * 128 * 128 * sd_bytes)
                     d_ht = rt.malloc(B * s_hv * 128 * 128 * sd_bytes)
+
+                    fp = lib.fwd_params_init()
+                    fp.variant = int(HcuLaVariant.GDN)
+                    fp.ckpt_mode = int(HcuLaCkptMode.NONE_RECOMPUTE)
+                    fp.flags = int(HcuLaFlags.STATE_V_FIRST | HcuLaFlags.USE_QK_L2NORM | HcuLaFlags.AUTO_CP) | state_flags
+                    fp.topo.batch_size = B
+                    fp.topo.num_tokens = B * T
+                    fp.topo.num_sequences = B
+                    fp.topo.total_chunks = nc_tot
+                    fp.topo.num_query_heads = s_hq
+                    fp.topo.num_value_heads = s_hv
+                    fp.topo.execution_cu_limit = cu
+                    fp.fusion.scale = scale
+                    fp.fusion.l2norm_eps = 1e-6
+                    fp.q_ptr = d_q; fp.k_ptr = d_k; fp.v_ptr = d_v
+                    fp.decay_g_ptr = d_g; fp.beta_ptr = d_b
+                    fp.initial_state_ptr = d_h0; fp.final_state_ptr = d_ht; fp.o_ptr = d_o
+                    ws_f = lib.fwd_workspace_bytes(fp)
+                    d_ws_f = rt.malloc(ws_f) if ws_f > 0 else 0
+                    lib.check_status(lib.fwd_bind_workspace(fp, d_ws_f, ws_f), "fwd_bind_workspace")
                     rt.sync()
                     try:
                         timings = rt.measure_ms(
-                            lambda: int(
-                                lib.flash_qla_fwd_paged_auto(
-                                    d_q, d_k, d_v, d_g, d_b, d_h0, None, None, None, None, d_o, None, d_ht,
-                                    None, 0, None, 0, flags, 0, 0, B, T, B, s_hq, s_hv, nc_tot, 0, 1, cu, scale, 1, 0, 1, 1e-6, None,
-                                )
-                            ),
+                            lambda: int(lib.fwd_run(fp, 0)),
                             mode=args.mode, warmup=args.warmup, iters=args.iters, l2_buf=l2_buf, l2_bytes=l2_bytes,
                         )
                         ledger = fwd_useful_ledger.raw_full5_ledger([T] * B, s_hq, s_hv)
@@ -3095,10 +3135,10 @@ def run_hip_ctypes_benchmarks(
                     except Exception as exc:
                         rows.append({"suite": "prefill", "shape": f"{B}x{T} ({s_hq},{s_hv}) {sd_name}", "status": f"ERROR: {exc}"})
                     finally:
-                        for ptr in (d_q, d_k, d_v, d_o, d_g, d_b, d_h0, d_ht):
+                        for ptr in (d_q, d_k, d_v, d_o, d_g, d_b, d_h0, d_ht, d_ws_f):
                             rt.free(ptr)
 
-        # 5. BWD (flash_qla_bwd)
+        # 5. BWD via unified hcu_la_bwd_run
         if "bwd" in requested:
             bwd_shapes = (
                 _parse_shape_specs(args.bwd_shapes, hq, hv)
@@ -3123,22 +3163,24 @@ def run_hip_ctypes_benchmarks(
                 d_dg = rt.malloc(B * T * s_hv * 4)
                 d_db = rt.malloc(B * T * s_hv * 4)
                 d_dh0 = rt.malloc(B * s_hv * 128 * 128 * 4)
-                bp = FlashQlaBwdParams()
-                lib.flash_qla_bwd_params_init(ctypes.byref(bp))
+                bp = lib.bwd_params_init()
+                bp.variant = int(HcuLaVariant.GDN)
+                bp.ckpt_mode = int(HcuLaCkptMode.NONE_RECOMPUTE)
+                bp.flags = int(HcuLaFlags.STATE_V_FIRST | HcuLaFlags.AUTO_CP)
+                bp.topo.batch_size = B; bp.topo.num_tokens = B * T; bp.topo.num_sequences = B
+                bp.topo.num_query_heads = s_hq; bp.topo.num_value_heads = s_hv; bp.topo.total_chunks = nc_tot
+                bp.topo.execution_cu_limit = cu
+                bp.fusion.scale = scale
                 bp.q_ptr = d_q; bp.k_ptr = d_k; bp.v_ptr = d_v; bp.dout_ptr = d_do
-                bp.raw_g_ptr = d_g; bp.beta_ptr = d_b; bp.initial_state_ptr = d_h0; bp.dht_ptr = d_dht
+                bp.decay_g_ptr = d_g; bp.beta_ptr = d_b; bp.initial_state_ptr = d_h0; bp.dht_ptr = d_dht
                 bp.dq_ptr = d_dq; bp.dk_ptr = d_dk; bp.dv_ptr = d_dv; bp.dg_ptr = d_dg; bp.dbeta_ptr = d_db; bp.dh0_ptr = d_dh0
-                bp.batch_size = B; bp.num_tokens = T; bp.num_sequences = B
-                bp.num_query_heads = s_hq; bp.num_value_heads = s_hv; bp.total_chunks = nc_tot
-                bp.state_v_first = 1; bp.has_initial_state = 1; bp.has_dht = 1
-                bp.persistent_blocks = cu; bp.scale = scale; bp.auto_cp = 1
-                ws_b = int(lib.flash_qla_bwd_workspace_bytes(ctypes.byref(bp)))
+                ws_b = lib.bwd_workspace_bytes(bp)
                 d_ws = rt.malloc(ws_b) if ws_b > 0 else 0
-                bp.workspace_ptr = d_ws; bp.workspace_bytes = ws_b
+                lib.check_status(lib.bwd_bind_workspace(bp, d_ws, ws_b), "bwd_bind_workspace")
                 rt.sync()
                 try:
                     timings = rt.measure_ms(
-                        lambda: int(lib.flash_qla_bwd(ctypes.byref(bp), None)),
+                        lambda: int(lib.bwd_run(bp, 0)),
                         mode=args.mode, warmup=args.warmup, iters=args.iters, l2_buf=l2_buf, l2_bytes=l2_bytes,
                     )
                     ledger = bwd_useful_ledger.raw_full6_ledger([T] * B, s_hq, s_hv)
@@ -3205,31 +3247,40 @@ def run_hip_ctypes_benchmarks(
                 d_dv = rt.malloc(T * bw_hv * 128 * 2)
                 d_dg = rt.malloc(T * bw_hv * 4)
                 d_db = rt.malloc(T * bw_hv * 4)
-                bp = FlashQlaBwdParams()
-                lib.flash_qla_bwd_params_init(ctypes.byref(bp))
+
+                fp = lib.fwd_params_init()
+                fp.variant = int(HcuLaVariant.GDN)
+                fp.ckpt_mode = int(HcuLaCkptMode.NONE_RECOMPUTE)
+                fp.flags = int(HcuLaFlags.AUTO_CP)
+                fp.topo.batch_size = 1; fp.topo.num_tokens = T; fp.topo.num_sequences = N
+                fp.topo.num_query_heads = bw_hq; fp.topo.num_value_heads = bw_hv; fp.topo.total_chunks = nt32
+                fp.topo.is_varlen = 1; fp.topo.execution_cu_limit = cu
+                fp.topo.d_cu_seqlens = d_cu; fp.topo.d_chunk_offsets = d_co
+                fp.fusion.scale = scale
+                fp.q_ptr = d_q; fp.k_ptr = d_k; fp.v_ptr = d_v; fp.decay_g_ptr = d_g; fp.beta_ptr = d_b; fp.o_ptr = d_o
+                ws_f = lib.fwd_workspace_bytes(fp)
+                d_ws_f = rt.malloc(ws_f) if ws_f > 0 else 0
+                lib.check_status(lib.fwd_bind_workspace(fp, d_ws_f, ws_f), "varlen_fwd_bind_workspace")
+
+                bp = lib.bwd_params_init()
+                bp.variant = int(HcuLaVariant.GDN)
+                bp.ckpt_mode = int(HcuLaCkptMode.NONE_RECOMPUTE)
+                bp.flags = int(HcuLaFlags.AUTO_CP)
+                bp.topo = fp.topo
+                bp.fusion.scale = scale
                 bp.q_ptr = d_q; bp.k_ptr = d_k; bp.v_ptr = d_v; bp.dout_ptr = d_do
-                bp.raw_g_ptr = d_g; bp.beta_ptr = d_b
-                bp.cu_seqlens_ptr = d_cu; bp.chunk_offsets_ptr = d_co
+                bp.decay_g_ptr = d_g; bp.beta_ptr = d_b
                 bp.dq_ptr = d_dq; bp.dk_ptr = d_dk; bp.dv_ptr = d_dv; bp.dg_ptr = d_dg; bp.dbeta_ptr = d_db
-                bp.batch_size = 1; bp.num_tokens = T; bp.num_sequences = N
-                bp.num_query_heads = bw_hq; bp.num_value_heads = bw_hv; bp.total_chunks = nt32
-                bp.is_varlen = 1; bp.state_v_first = 0; bp.has_initial_state = 0; bp.has_dht = 0
-                bp.persistent_blocks = cu; bp.scale = scale; bp.auto_cp = 1
-                ws_b = int(lib.flash_qla_bwd_workspace_bytes(ctypes.byref(bp)))
+                ws_b = lib.bwd_workspace_bytes(bp)
                 d_ws = rt.malloc(ws_b) if ws_b > 0 else 0
-                bp.workspace_ptr = d_ws; bp.workspace_bytes = ws_b
+                lib.check_status(lib.bwd_bind_workspace(bp, d_ws, ws_b), "varlen_bwd_bind_workspace")
                 rt.sync()
 
                 fwd_ms = 0.0
                 bwd_ms = 0.0
                 try:
                     t_fwd = rt.measure_ms(
-                        lambda: int(
-                            lib.flash_qla_fwd_paged_auto(
-                                d_q, d_k, d_v, d_g, d_b, None, d_cu, d_co, None, None, d_o, None, None,
-                                None, 0, None, 0, 0, 0, 0, 1, T, N, bw_hq, bw_hv, nt32, 1, 0, cu, scale, 1, 0, 0, 1e-6, None,
-                            )
-                        ),
+                        lambda: int(lib.fwd_run(fp, 0)),
                         mode=args.mode, warmup=args.warmup, iters=args.iters, l2_buf=l2_buf, l2_bytes=l2_bytes,
                     )
                     fwd_ledger = fwd_useful_ledger.raw_full5_ledger(lengths, bw_hq, bw_hv)
@@ -3252,7 +3303,7 @@ def run_hip_ctypes_benchmarks(
 
                 try:
                     t_bwd = rt.measure_ms(
-                        lambda: int(lib.flash_qla_bwd(ctypes.byref(bp), None)),
+                        lambda: int(lib.bwd_run(bp, 0)),
                         mode=args.mode, warmup=args.warmup, iters=args.iters, l2_buf=l2_buf, l2_bytes=l2_bytes,
                     )
                     bwd_ledger = bwd_useful_ledger.raw_full6_ledger(lengths, bw_hq, bw_hv)
@@ -3279,7 +3330,7 @@ def run_hip_ctypes_benchmarks(
                         "steady_median_ms": round(2.0 * fwd_ms + bwd_ms, 4),
                         "fwd_ms": round(fwd_ms, 4), "bwd_ms": round(bwd_ms, 4), "status": "OK",
                     })
-                for ptr in (d_cu, d_co, d_q, d_k, d_v, d_o, d_do, d_g, d_b, d_dq, d_dk, d_dv, d_dg, d_db, d_ws):
+                for ptr in (d_cu, d_co, d_q, d_k, d_v, d_o, d_do, d_g, d_b, d_dq, d_dk, d_dv, d_dg, d_db, d_ws_f, d_ws):
                     rt.free(ptr)
     finally:
         rt.free(l2_buf)
@@ -3335,7 +3386,7 @@ def _print_table(roofline: dict[str, Any], rows: list[dict[str, Any]]) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--lib-path", type=Path, default=None, help="Path to libflash_qla.so")
+    ap.add_argument("--lib-path", type=Path, default=None, help="Path to libhcu_linear_attn.so")
     ap.add_argument(
         "--backend",
         choices=("auto", "torch", "hip_ctypes"),
@@ -3366,15 +3417,15 @@ def main() -> int:
     ap.add_argument("--hq", type=int, default=16)
     ap.add_argument("--hv", type=int, default=32)
     ap.add_argument("--state-dtype", choices=("bf16", "fp32", "both"), default="bf16")
-    ap.add_argument("--compare-triton", action="store_true", help="Benchmark Triton reference alongside FlashQLA")
-    ap.add_argument("--verify-triton", action="store_true", help="Also verify Triton reference output matches FlashQLA")
+    ap.add_argument("--compare-triton", action="store_true", help="Benchmark Triton reference alongside hcu-linear-attention")
+    ap.add_argument("--verify-triton", action="store_true", help="Also verify Triton reference output matches hcu-linear-attention")
     ap.add_argument("--peak-bw-gbs", type=float, default=0.0, help="Override HBM peak GB/s")
     ap.add_argument("--peak-tflops", type=float, default=0.0, help="Override BF16 peak TFLOPS")
     ap.add_argument("--receipt-out", type=Path, default=None, help="Write JSON performance receipt")
     args = ap.parse_args()
 
     if args.lib_path is not None:
-        os.environ["FLASH_QLA_LIB_PATH"] = str(args.lib_path.resolve())
+        os.environ["HCU_LA_LIB_PATH"] = str(args.lib_path.resolve())
 
     requested = {s.strip().lower() for s in args.suites.split(",") if s.strip()}
     if args.packed_varlen_suite:
@@ -3413,17 +3464,17 @@ def main() -> int:
         )
         flusher = None if args.no_flush_l2 else L2Flusher(torch_mod, size_mb=64)
         rows = []
-        need_flash = bool(requested - {"calibrate"})
+        need_lib = bool(requested - {"calibrate"})
         lib_resolved = None
         binary_sha256 = "none"
 
-        if need_flash:
-            import flash_qla  # noqa: E402
+        if need_lib:
+            import hcu_linear_attn as hcu_la  # noqa: E402
 
-            lib_resolved = Path(flash_qla.get_library_path()).resolve()
+            lib_resolved = hcu_la.get_library_path().resolve()
             if lib_resolved.is_file():
                 binary_sha256 = _file_sha256(lib_resolved)
-            flash_qla.load_library()
+            hcu_la.load_library(lib_resolved)
 
             prefill_shapes = (
                 _parse_shape_specs(args.prefill_shapes, args.hq, args.hv)
@@ -3439,7 +3490,7 @@ def main() -> int:
             if "decode" in requested:
                 rows.extend(
                     bench_decode_suite_torch(
-                        torch_mod, flash_qla, roofline,
+                        torch_mod, hcu_la, roofline,
                         batches=_parse_int_list(args.decode_batches), hq=args.hq, hv=args.hv,
                         state_dtypes=state_dtypes, mode=args.mode, warmup=args.warmup,
                         iters=args.iters, flusher=flusher, compare_triton=args.compare_triton,
@@ -3448,7 +3499,7 @@ def main() -> int:
             if "super_decode" in requested:
                 rows.extend(
                     bench_super_decode_suite_torch(
-                        torch_mod, flash_qla, roofline,
+                        torch_mod, hcu_la, roofline,
                         batches=_parse_int_list(args.decode_batches), hq=args.hq, hv=args.hv,
                         mode=args.mode, warmup=args.warmup, iters=args.iters, flusher=flusher,
                         compare_triton=args.compare_triton, verify_triton=args.verify_triton,
@@ -3457,14 +3508,14 @@ def main() -> int:
             if "rmsnorm" in requested:
                 rows.extend(
                     bench_rmsnorm_suite_torch(
-                        torch_mod, flash_qla, roofline,
+                        torch_mod, hcu_la, roofline,
                         mode=args.mode, warmup=args.warmup, iters=args.iters, flusher=flusher,
                     )
                 )
             if "prefill" in requested:
                 rows.extend(
                     bench_prefill_suite_torch(
-                        torch_mod, flash_qla, roofline,
+                        torch_mod, hcu_la, roofline,
                         shapes=prefill_shapes,
                         state_dtypes=state_dtypes, mode=args.mode, warmup=args.warmup,
                         iters=args.iters, flusher=flusher, compare_triton=args.compare_triton,
@@ -3474,7 +3525,7 @@ def main() -> int:
             if "bwd" in requested:
                 rows.extend(
                     bench_bwd_suite_torch(
-                        torch_mod, flash_qla, roofline,
+                        torch_mod, hcu_la, roofline,
                         shapes=bwd_shapes,
                         mode=args.mode, warmup=args.warmup, iters=args.iters, flusher=flusher,
                         compare_triton=args.compare_triton, verify_triton=args.verify_triton,
@@ -3484,7 +3535,7 @@ def main() -> int:
                 bw_cases = _load_packed_varlen_cases(args.packed_varlen_cases_jsonl, args.packed_varlen_cases)
                 rows.extend(
                     bench_packed_varlen_suite_torch(
-                        torch_mod, flash_qla, roofline,
+                        torch_mod, hcu_la, roofline,
                         cases=bw_cases, hq=args.packed_varlen_hq, hv=args.packed_varlen_hv,
                         mode=args.mode, warmup=args.warmup, iters=args.iters, flusher=flusher,
                         compare_triton=args.compare_triton, verify_triton=args.verify_triton,
@@ -3494,7 +3545,7 @@ def main() -> int:
                 bw_cases = _load_packed_varlen_cases(args.packed_varlen_cases_jsonl, args.packed_varlen_cases)
                 rows.extend(
                     bench_autograd_suite_torch(
-                        torch_mod, flash_qla, roofline,
+                        torch_mod, hcu_la, roofline,
                         cases=bw_cases, hq=args.packed_varlen_hq, hv=args.packed_varlen_hv,
                         mode=args.mode, warmup=args.warmup, iters=args.iters, flusher=flusher,
                     )

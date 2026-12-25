@@ -14,7 +14,7 @@ Design invariants:
 from __future__ import annotations
 
 import math
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -25,10 +25,13 @@ from ._c_api import (
     HcuLaCkptMode,
     HcuLaFlags,
     HcuLaGateFusion,
+    HcuLaSuperDecodeFlags,
+    HcuLaSuperDecodeParams,
     HcuLaVariant,
     current_hip_stream,
     get_library,
     make_host_i64_array,
+    resolve_variant,
 )
 
 _LOG2E: float = 1.0 / math.log(2.0)
@@ -206,6 +209,63 @@ def _extract_row_stride_qkv(t: Tensor, b: int, tq: int, heads: int, dim: int) ->
     return t_c, 0
 
 
+def _extract_prefill_strided_qkv(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    variant: int,
+    ckpt_mode: int,
+    flags: int,
+) -> Tuple[Tensor, Tensor, Tensor, int, int, int]:
+    """Preserve zero-copy 16B-aligned strided [1, T, H, 128] mixed_qkv views on GDN inference."""
+    if (
+        variant == int(HcuLaVariant.GDN)
+        and ckpt_mode == int(HcuLaCkptMode.NONE_RECOMPUTE)
+        and (int(flags) & int(HcuLaFlags.LITERAL_ZERO_SCALE)) == 0
+        and q.ndim == 4
+        and k.ndim == 4
+        and v.ndim == 4
+        and q.shape[0] == 1
+        and k.shape[0] == 1
+        and v.shape[0] == 1
+        and q.shape[1] == k.shape[1] == v.shape[1]
+        and q.shape[2] == k.shape[2]
+        and q.shape[3] == 128
+        and k.shape[3] == 128
+        and v.shape[3] == 128
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and v.dtype == torch.bfloat16
+    ):
+        hq = int(q.shape[2])
+        hv = int(v.shape[2])
+
+        def _check(t: Tensor, heads: int) -> Tuple[bool, int]:
+            if t.is_contiguous():
+                return True, 0
+            st = t.stride()
+            ok = (
+                st[3] == 1
+                and st[2] == 128
+                and st[1] >= heads * 128
+                and (st[1] & 7) == 0
+                and (int(t.data_ptr()) & 15) == 0
+            )
+            return ok, (int(st[1]) if ok else 0)
+
+        q_ok, q_rs = _check(q, hq)
+        k_ok, k_rs = _check(k, hq)
+        v_ok, v_rs = _check(v, hv)
+        if q_ok and k_ok and v_ok and (q_rs > 0 or k_rs > 0 or v_rs > 0):
+            return q, k, v, q_rs, k_rs, v_rs
+
+    q_c = _ensure_contig(q, torch.bfloat16)
+    k_c = _ensure_contig(k, torch.bfloat16)
+    v_c = _ensure_contig(v, torch.bfloat16)
+    assert q_c is not None and k_c is not None and v_c is not None
+    return q_c, k_c, v_c, 0, 0, 0
+
+
 def _kda_chunk_cumsum_log2(
     g_raw: Tensor,
     is_varlen: bool,
@@ -378,10 +438,9 @@ def fwd_op(
     """Forward pass custom op for all 5 variants (`GDN`, `KDA`, `MAMBA2`, `GDP`, `GDN2`)."""
     lib = get_library()
 
-    q_c = _ensure_contig(q, torch.bfloat16)
-    k_c = _ensure_contig(k, torch.bfloat16)
-    v_c = _ensure_contig(v, torch.bfloat16)
-    assert q_c is not None and k_c is not None and v_c is not None
+    q_c, k_c, v_c, q_rs, k_rs, v_rs = _extract_prefill_strided_qkv(
+        q, k, v, variant, ckpt_mode, flags
+    )
 
     b, t_seq, hq, dk = q_c.shape
     hv = int(v_c.shape[2])
@@ -518,11 +577,16 @@ def fwd_op(
     )
 
     stream = current_hip_stream(q_c.device)
-    st = lib.fwd_run(p, stream)
+    if q_rs > 0 or k_rs > 0 or v_rs > 0:
+        st = lib.fwd_strided_run(p, q_rs, k_rs, v_rs, stream)
+        run_ctx = "hcu_la_fwd_strided_run"
+    else:
+        st = lib.fwd_run(p, stream)
+        run_ctx = "hcu_la_fwd_run"
     # Keep host_cu_ref and transient workspace alive until launch returns.
     _keepalive = (host_cu_ref, ws)
     del _keepalive
-    lib.check_status(st, context="hcu_la_fwd_run")
+    lib.check_status(st, context=run_ctx)
     return o, final_state, saved_f0, saved_f1, saved_h, cp_h0
 
 
@@ -1483,10 +1547,9 @@ def extend_inplace_op(
     """In-place paged `MambaPool` `EXTEND` custom op (`CKPT_NONE_RECOMPUTE`, zero state copy)."""
     lib = get_library()
 
-    q_c = _ensure_contig(q, torch.bfloat16)
-    k_c = _ensure_contig(k, torch.bfloat16)
-    v_c = _ensure_contig(v, torch.bfloat16)
-    assert q_c is not None and k_c is not None and v_c is not None
+    q_c, k_c, v_c, q_rs, k_rs, v_rs = _extract_prefill_strided_qkv(
+        q, k, v, variant, int(HcuLaCkptMode.NONE_RECOMPUTE), flags
+    )
 
     b, t_seq, hq, dk = q_c.shape
     hv = int(v_c.shape[2])
@@ -1610,10 +1673,15 @@ def extend_inplace_op(
     )
 
     stream = current_hip_stream(q_c.device)
-    st = lib.fwd_run(p, stream)
+    if q_rs > 0 or k_rs > 0 or v_rs > 0:
+        st = lib.fwd_strided_run(p, q_rs, k_rs, v_rs, stream)
+        run_ctx = "hcu_la_fwd_strided_run(extend_inplace)"
+    else:
+        st = lib.fwd_run(p, stream)
+        run_ctx = "hcu_la_fwd_run(extend_inplace)"
     _keepalive = (host_cu_ref, ws)
     del _keepalive
-    lib.check_status(st, context="hcu_la_fwd_run(extend_inplace)")
+    lib.check_status(st, context=run_ctx)
     return o
 
 
@@ -1658,10 +1726,752 @@ def _extend_inplace_op_fake(
     return torch.empty((b, t_seq, hv, dv), dtype=torch.bfloat16, device=q.device)
 
 
+# ---------------------------------------------------------------------------
+# 5. Specialized Fused GDN Extensions (Super Decode, RMSNormGated, QK L2Norm)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_stream_arg(device: torch.device, stream: Optional[Any]) -> int:
+    if stream is None:
+        return current_hip_stream(device)
+    if isinstance(stream, int):
+        return int(stream)
+    if hasattr(stream, "cuda_stream"):
+        return int(stream.cuda_stream)
+    raise TypeError(f"Unsupported stream type: {type(stream)!r}")
+
+
+def _prepare_rmsnorm_bf16_tensor(
+    t: Tensor, name: str, expected_shape: Tuple[int, ...], hv: int
+) -> Tuple[Tensor, int]:
+    if t.dtype != torch.bfloat16:
+        raise TypeError(f"{name} must be torch.bfloat16, got {t.dtype}")
+    if tuple(t.shape) != expected_shape:
+        raise ValueError(f"{name} shape mismatch: expected {expected_shape}, got {tuple(t.shape)}")
+    if t.is_contiguous():
+        return t, 0
+    if t.ndim == 3:
+        st = t.stride()
+        if (
+            st[2] == 1
+            and st[1] == 128
+            and st[0] >= hv * 128
+            and (st[0] & 7) == 0
+            and (int(t.data_ptr()) & 15) == 0
+        ):
+            return t, int(st[0])
+    return t.contiguous(), 0
+
+
+def _prepare_rmsnorm_weight(weight: Tensor, hv: int) -> Tuple[Tensor, int, int]:
+    if weight.dtype == torch.bfloat16:
+        w_is_fp32 = 0
+    elif weight.dtype == torch.float32:
+        w_is_fp32 = 1
+    else:
+        raise TypeError(f"weight must be bfloat16 or float32, got {weight.dtype}")
+    w = weight if weight.is_contiguous() else weight.contiguous()
+    if w.numel() == 128 and (w.ndim == 1 or tuple(w.shape) == (1, 128)):
+        return w, w_is_fp32, 1
+    if w.numel() == hv * 128 and (tuple(w.shape) == (hv, 128) or tuple(w.shape) == (hv * 128,)):
+        return w, w_is_fp32, 0
+    raise ValueError(
+        f"weight must have shape [128] (shared across heads) or [{hv}, 128] / [{hv * 128}], got {tuple(w.shape)}"
+    )
+
+
+def rmsnorm_gated(
+    x: Tensor,
+    weight: Tensor,
+    z: Optional[Tensor] = None,
+    *,
+    eps: float = 1e-6,
+    norm_before_gate: bool = True,
+    out: Optional[Tensor] = None,
+    stream: Optional[Any] = None,
+) -> Tensor:
+    """Fused per-head RMSNormGated on BF16 `[..., Hv, 128] -> BF16 [..., Hv, 128]`.
+
+    Computes:
+      - `norm_before_gate=True`:  `y = RMSNorm(x, weight, eps) * SiLU(z)`
+      - `norm_before_gate=False`: `y = RMSNorm(x * SiLU(z), weight, eps)`
+      - `z=None`:                 `y = RMSNorm(x, weight, eps)`
+    Supports shared `[128]` or per-head `[Hv, 128]` / `[Hv * 128]` BF16/FP32 weights.
+    """
+    lib = get_library()
+    if x.ndim < 2 or int(x.shape[-2]) <= 0 or int(x.shape[-1]) != 128:
+        raise ValueError(f"x must have shape [..., Hv, 128] with Hv > 0, got {tuple(x.shape)}")
+    x_shape = tuple(x.shape)
+    hv = int(x_shape[-2])
+    num_rows = 1
+    for d in x_shape[:-2]:
+        num_rows *= int(d)
+
+    x_in, x_rs = _prepare_rmsnorm_bf16_tensor(x, "x", x_shape, hv)
+    if z is not None:
+        z_in, z_rs = _prepare_rmsnorm_bf16_tensor(z, "z", x_shape, hv)
+        z_ptr = _tensor_ptr(z_in)
+    else:
+        z_rs = 0
+        z_ptr = 0
+    w_in, w_is_fp32, w_shared = _prepare_rmsnorm_weight(weight, hv)
+
+    if out is not None:
+        if out.dtype != torch.bfloat16 or tuple(out.shape) != x_shape or not out.is_contiguous():
+            raise ValueError(
+                f"out must be contiguous BF16 {x_shape}, got {out.dtype} {tuple(out.shape)}"
+            )
+        y = out
+    else:
+        y = torch.empty(x_shape, dtype=torch.bfloat16, device=x_in.device)
+
+    stream_val = _resolve_stream_arg(x_in.device, stream)
+    st = lib.rmsnorm_gated_bf16(
+        _tensor_ptr(x_in),
+        z_ptr,
+        _tensor_ptr(w_in),
+        _tensor_ptr(y),
+        num_rows,
+        hv,
+        128,
+        w_is_fp32,
+        w_shared,
+        1 if norm_before_gate else 0,
+        float(eps),
+        x_rs,
+        z_rs,
+        0,
+        stream_val,
+    )
+    lib.check_status(st, context="hcu_la_rmsnorm_gated_bf16")
+    return y
+
+
+def rmsnorm_gated_quant_fp8(
+    x: Tensor,
+    weight: Tensor,
+    z: Optional[Tensor] = None,
+    *,
+    eps: float = 1e-6,
+    norm_before_gate: bool = True,
+    fp8_dtype: Optional[torch.dtype] = None,
+    fp8_max: Optional[float] = None,
+    min_scale: float = 1e-12,
+    out: Optional[Tensor] = None,
+    scale_out: Optional[Tensor] = None,
+    stream: Optional[Any] = None,
+) -> Tuple[Tensor, Tensor]:
+    """Fused per-head RMSNormGated + per-token dynamic FP8 quantization (`e4m3fn` or `e4m3fnuz`).
+
+    Returns `(q_out, scale_out)` with default shapes `([M, Hv * 128], [M, 1])`.
+    """
+    lib = get_library()
+    if x.ndim < 2 or int(x.shape[-2]) <= 0 or int(x.shape[-1]) != 128:
+        raise ValueError(f"x must have shape [..., Hv, 128] with Hv > 0, got {tuple(x.shape)}")
+    x_shape = tuple(x.shape)
+    hv = int(x_shape[-2])
+    num_rows = 1
+    for d in x_shape[:-2]:
+        num_rows *= int(d)
+
+    x_in, x_rs = _prepare_rmsnorm_bf16_tensor(x, "x", x_shape, hv)
+    if z is not None:
+        z_in, z_rs = _prepare_rmsnorm_bf16_tensor(z, "z", x_shape, hv)
+        z_ptr = _tensor_ptr(z_in)
+    else:
+        z_rs = 0
+        z_ptr = 0
+    w_in, w_is_fp32, w_shared = _prepare_rmsnorm_weight(weight, hv)
+
+    dt_e4m3fn = getattr(torch, "float8_e4m3fn", None)
+    dt_e4m3fnuz = getattr(torch, "float8_e4m3fnuz", None)
+    if fp8_dtype is None:
+        fp8_dtype = out.dtype if out is not None else dt_e4m3fn
+    if fp8_dtype is None:
+        raise RuntimeError("Installed PyTorch does not define float8_e4m3fn / float8_e4m3fnuz")
+    if fp8_dtype == dt_e4m3fn:
+        fp8_is_fnuz = 0
+    elif dt_e4m3fnuz is not None and fp8_dtype == dt_e4m3fnuz:
+        fp8_is_fnuz = 1
+    else:
+        raise TypeError(f"fp8_dtype must be float8_e4m3fn or float8_e4m3fnuz, got {fp8_dtype}")
+
+    if out is not None:
+        if out.dtype != fp8_dtype or out.numel() != num_rows * hv * 128 or not out.is_contiguous():
+            raise ValueError(
+                f"out must be contiguous {fp8_dtype} with {num_rows * hv * 128} elems, got {out.dtype} {tuple(out.shape)}"
+            )
+        q_out = out
+    else:
+        q_out = torch.empty((num_rows, hv * 128), dtype=fp8_dtype, device=x_in.device)
+
+    if scale_out is not None:
+        if scale_out.dtype != torch.float32 or scale_out.numel() != num_rows or not scale_out.is_contiguous():
+            raise ValueError(
+                f"scale_out must be contiguous float32 with {num_rows} elems, got {scale_out.dtype} {tuple(scale_out.shape)}"
+            )
+        s_out = scale_out
+    else:
+        s_out = torch.empty((num_rows, 1), dtype=torch.float32, device=x_in.device)
+
+    eff_fp8_max = 0.0 if fp8_max is None else float(fp8_max)
+    stream_val = _resolve_stream_arg(x_in.device, stream)
+    st = lib.rmsnorm_gated_quant_fp8(
+        _tensor_ptr(x_in),
+        z_ptr,
+        _tensor_ptr(w_in),
+        _tensor_ptr(q_out),
+        _tensor_ptr(s_out),
+        num_rows,
+        hv,
+        128,
+        w_is_fp32,
+        w_shared,
+        1 if norm_before_gate else 0,
+        fp8_is_fnuz,
+        float(eps),
+        eff_fp8_max,
+        float(min_scale),
+        x_rs,
+        z_rs,
+        0,
+        stream_val,
+    )
+    lib.check_status(st, context="hcu_la_rmsnorm_gated_quant_fp8")
+    return q_out, s_out
+
+
+def qk_l2norm_fwd(
+    q: Tensor,
+    k: Tensor,
+    *,
+    eps: float = 1e-6,
+    output_rstd: bool = False,
+    stream: Optional[Any] = None,
+) -> Union[Tuple[Tensor, Tensor], Tuple[Tensor, Tensor, Tensor, Tensor]]:
+    """Standalone FP32 Q/K L2-normalization on BF16 `[..., Hq, 128]`."""
+    lib = get_library()
+    if q.shape != k.shape or q.ndim < 2 or int(q.shape[-2]) <= 0 or int(q.shape[-1]) != 128:
+        raise ValueError(
+            f"q and k must share shape [..., Hq, 128] with Hq > 0, got q={tuple(q.shape)}, k={tuple(k.shape)}"
+        )
+    q_c = _ensure_contig(q, torch.bfloat16)
+    k_c = _ensure_contig(k, torch.bfloat16)
+    assert q_c is not None and k_c is not None
+    hq = int(q_c.shape[-2])
+    num_rows = q_c.numel() // (hq * 128)
+    q_norm = torch.empty_like(q_c)
+    k_norm = torch.empty_like(k_c)
+    rstd_shape = (*q_c.shape[:-1],)
+    q_rstd = torch.empty(rstd_shape, dtype=torch.float32, device=q_c.device) if output_rstd else None
+    k_rstd = torch.empty(rstd_shape, dtype=torch.float32, device=q_c.device) if output_rstd else None
+    st = lib.qk_l2norm_fwd(
+        _tensor_ptr(q_c),
+        _tensor_ptr(k_c),
+        _tensor_ptr(q_norm),
+        _tensor_ptr(k_norm),
+        _tensor_ptr(q_rstd),
+        _tensor_ptr(k_rstd),
+        num_rows,
+        hq,
+        float(eps),
+        _resolve_stream_arg(q_c.device, stream),
+    )
+    lib.check_status(st, context="hcu_la_qk_l2norm_fwd")
+    if output_rstd:
+        assert q_rstd is not None and k_rstd is not None
+        return q_norm, k_norm, q_rstd, k_rstd
+    return q_norm, k_norm
+
+
+def qk_l2norm_bwd(
+    q_norm: Tensor,
+    k_norm: Tensor,
+    q_rstd: Tensor,
+    k_rstd: Tensor,
+    dq_norm: Tensor,
+    dk_norm: Tensor,
+    *,
+    stream: Optional[Any] = None,
+) -> Tuple[Tensor, Tensor]:
+    """Standalone FP32 Q/K L2-normalization VJP on BF16 `[..., Hq, 128]`."""
+    lib = get_library()
+    if (
+        q_norm.shape != k_norm.shape
+        or q_norm.ndim < 2
+        or int(q_norm.shape[-2]) <= 0
+        or int(q_norm.shape[-1]) != 128
+    ):
+        raise ValueError(
+            f"Expected matching [..., Hq, 128] q_norm/k_norm with Hq > 0, got q_norm={tuple(q_norm.shape)}, k_norm={tuple(k_norm.shape)}"
+        )
+    if dq_norm.shape != q_norm.shape or dk_norm.shape != k_norm.shape:
+        raise ValueError(
+            f"Expected dq_norm/dk_norm matching {tuple(q_norm.shape)}, got dq_norm={tuple(dq_norm.shape)}, dk_norm={tuple(dk_norm.shape)}"
+        )
+    expected_rstd = tuple(q_norm.shape[:-1])
+    valid_rstd_shapes = (expected_rstd, (*expected_rstd, 1))
+    if tuple(q_rstd.shape) not in valid_rstd_shapes or tuple(k_rstd.shape) not in valid_rstd_shapes:
+        raise ValueError(
+            f"Expected q_rstd/k_rstd shape {expected_rstd}, got q_rstd={tuple(q_rstd.shape)}, k_rstd={tuple(k_rstd.shape)}"
+        )
+    qn_c = _ensure_contig(q_norm, torch.bfloat16)
+    kn_c = _ensure_contig(k_norm, torch.bfloat16)
+    qr_c = _ensure_contig(q_rstd, torch.float32)
+    kr_c = _ensure_contig(k_rstd, torch.float32)
+    dqn_c = _ensure_contig(dq_norm, torch.bfloat16)
+    dkn_c = _ensure_contig(dk_norm, torch.bfloat16)
+    assert qn_c is not None and kn_c is not None and qr_c is not None and kr_c is not None
+    assert dqn_c is not None and dkn_c is not None
+    hq = int(qn_c.shape[-2])
+    num_rows = qn_c.numel() // (hq * 128)
+    dq = torch.empty_like(qn_c)
+    dk = torch.empty_like(kn_c)
+    st = lib.qk_l2norm_bwd(
+        _tensor_ptr(qn_c),
+        _tensor_ptr(kn_c),
+        _tensor_ptr(qr_c),
+        _tensor_ptr(kr_c),
+        _tensor_ptr(dqn_c),
+        _tensor_ptr(dkn_c),
+        _tensor_ptr(dq),
+        _tensor_ptr(dk),
+        num_rows,
+        hq,
+        _resolve_stream_arg(qn_c.device, stream),
+    )
+    lib.check_status(st, context="hcu_la_qk_l2norm_bwd")
+    return dq, dk
+
+
+def _prep_sdec_2d_or_3d_bf16(t: Tensor, name: str, bsz: int, heads: int) -> Tuple[Tensor, int]:
+    if t.dtype != torch.bfloat16:
+        raise TypeError(f"{name} must be torch.bfloat16, got {t.dtype}")
+    if t.ndim == 2:
+        if int(t.shape[0]) != bsz or int(t.shape[1]) != heads * 128:
+            raise ValueError(f"{name} expected [{bsz}, {heads * 128}], got {tuple(t.shape)}")
+        if int(t.stride(1)) == 1:
+            return t, int(t.stride(0))
+        return t.contiguous(), heads * 128
+    if t.ndim == 3:
+        if int(t.shape[0]) != bsz or int(t.shape[1]) != heads or int(t.shape[2]) != 128:
+            raise ValueError(f"{name} expected [{bsz}, {heads}, 128], got {tuple(t.shape)}")
+        if int(t.stride(2)) == 1 and (heads == 1 or int(t.stride(1)) == 128):
+            return t, int(t.stride(0))
+        return t.contiguous(), heads * 128
+    raise ValueError(f"{name} must be 2D or 3D, got {tuple(t.shape)}")
+
+
+def _prep_sdec_ab(t: Tensor, name: str, bsz: int, hv: int) -> Tuple[Tensor, int, bool]:
+    if t.dtype == torch.bfloat16:
+        is_f32 = False
+    elif t.dtype == torch.float32:
+        is_f32 = True
+    else:
+        raise TypeError(f"{name} must be BF16 or FP32, got {t.dtype}")
+    if t.ndim == 3 and int(t.shape[1]) == 1:
+        t = t[:, 0, :]
+    if t.ndim != 2 or int(t.shape[0]) != bsz or int(t.shape[1]) != hv:
+        raise ValueError(f"{name} expected [{bsz}, {hv}], got {tuple(t.shape)}")
+    if int(t.stride(1)) == 1:
+        return t, int(t.stride(0)), is_f32
+    return t.contiguous(), hv, is_f32
+
+
+def _prep_sdec_cache_indices(cache_indices: Optional[Tensor], bsz: int) -> Tuple[Optional[Tensor], bool]:
+    if cache_indices is None:
+        return None, True
+    if cache_indices.ndim != 1 or int(cache_indices.shape[0]) != bsz:
+        raise ValueError(f"cache_indices expected 1D [{bsz}], got {tuple(cache_indices.shape)}")
+    if cache_indices.dtype == torch.int32:
+        idx_is_i32 = True
+        align_mask = 3
+    elif cache_indices.dtype == torch.int64:
+        idx_is_i32 = False
+        align_mask = 7
+    else:
+        raise TypeError(f"cache_indices must be int32 or int64, got {cache_indices.dtype}")
+    if cache_indices.is_contiguous() and (int(cache_indices.data_ptr()) & align_mask) == 0:
+        return cache_indices, idx_is_i32
+    return cache_indices.contiguous(), idx_is_i32
+
+
+def super_decode(
+    *,
+    ssm_states: Any,
+    a_log: Tensor,
+    dt_bias: Tensor,
+    conv_state: Optional[Tensor] = None,
+    conv_weight: Optional[Tensor] = None,
+    conv_bias: Optional[Tensor] = None,
+    norm_weight: Optional[Tensor] = None,
+    cache_indices: Optional[Tensor] = None,
+    qkvzba: Optional[Tensor] = None,
+    mixed_qkvz: Optional[Tensor] = None,
+    mixed_ba: Optional[Tensor] = None,
+    mixed_qkv: Optional[Tensor] = None,
+    q: Optional[Tensor] = None,
+    k: Optional[Tensor] = None,
+    v: Optional[Tensor] = None,
+    z: Optional[Tensor] = None,
+    a: Optional[Tensor] = None,
+    b: Optional[Tensor] = None,
+    num_q_heads: Optional[int] = None,
+    num_v_heads: Optional[int] = None,
+    scale: Optional[float] = None,
+    silu_activation: bool = True,
+    use_qk_l2norm: bool = True,
+    l2norm_eps: float = 1e-6,
+    rms_eps: float = 1e-6,
+    norm_before_gate: bool = True,
+    variant: Union[int, str, HcuLaVariant] = HcuLaVariant.GDN,
+    num_xcds: int = 0,
+    out: Optional[Tensor] = None,
+    stream: Optional[Any] = None,
+) -> Tensor:
+    """4-in-1 fused HCU GDN Decode (`T = 1`, `0 B` caller workspace, HIP Graph safe):
+    strided `qkvzba` split + in-place `causal_conv1d_update` + V-first paged GDN decode + `RMSNormGated`.
+
+    Accepts `ssm_states` either as a 4D V-first `Tensor` `[num_slots, Hv, V=128, K=128]`
+    or a `MambaPool(..., state_v_first=True)` instance.
+    """
+    lib = get_library()
+    resolved_var = resolve_variant(variant)
+
+    if hasattr(ssm_states, "ssm_states"):
+        if not getattr(ssm_states, "state_v_first", True):
+            raise ValueError("super_decode requires a V-first MambaPool (state_v_first=True)")
+        pool_tensor: Tensor = ssm_states.ssm_states
+    else:
+        pool_tensor = ssm_states
+
+    if pool_tensor.ndim != 4 or int(pool_tensor.shape[2]) != 128 or int(pool_tensor.shape[3]) != 128:
+        raise ValueError(
+            f"ssm_states expected [num_slots, Hv, 128, 128], got {tuple(pool_tensor.shape)}"
+        )
+    hv = int(pool_tensor.shape[1]) if num_v_heads is None else int(num_v_heads)
+    if hv != int(pool_tensor.shape[1]):
+        raise ValueError(
+            f"num_v_heads={hv} does not match ssm_states.shape[1]={pool_tensor.shape[1]}"
+        )
+    num_slots = int(pool_tensor.shape[0])
+    ssm_slot_stride = int(pool_tensor.stride(0))
+    if pool_tensor.dtype == torch.bfloat16:
+        ssm_is_bf16 = True
+    elif pool_tensor.dtype == torch.float32:
+        ssm_is_bf16 = False
+    else:
+        raise TypeError(f"ssm_states must be BF16 or FP32, got {pool_tensor.dtype}")
+
+    if qkvzba is not None:
+        if qkvzba.ndim != 2:
+            raise ValueError(f"qkvzba expected 2D [B, D], got {tuple(qkvzba.shape)}")
+        bsz = int(qkvzba.shape[0])
+        rem = int(qkvzba.shape[1]) - 2 * hv * 128 - 2 * hv
+        if rem <= 0 or (rem % 256) != 0:
+            raise ValueError(
+                f"Cannot infer num_q_heads from qkvzba shape {tuple(qkvzba.shape)} and Hv={hv}"
+            )
+        hq = rem // 256 if num_q_heads is None else int(num_q_heads)
+        if hq <= 0 or rem != 256 * hq:
+            raise ValueError(
+                f"num_q_heads={hq} does not match qkvzba shape {tuple(qkvzba.shape)} and Hv={hv} (expected {rem // 256})"
+            )
+        q_dim = hq * 128
+        v_dim = hv * 128
+        q_t = qkvzba[:, :q_dim]
+        k_t = qkvzba[:, q_dim : 2 * q_dim]
+        v_t = qkvzba[:, 2 * q_dim : 2 * q_dim + v_dim]
+        z_t: Optional[Tensor] = qkvzba[:, 2 * q_dim + v_dim : 2 * q_dim + 2 * v_dim]
+        b_t = qkvzba[:, 2 * q_dim + 2 * v_dim : 2 * q_dim + 2 * v_dim + hv]
+        a_t = qkvzba[:, 2 * q_dim + 2 * v_dim + hv : 2 * q_dim + 2 * v_dim + 2 * hv]
+    elif mixed_qkvz is not None:
+        if mixed_qkvz.ndim != 2:
+            raise ValueError(f"mixed_qkvz expected 2D, got {tuple(mixed_qkvz.shape)}")
+        bsz = int(mixed_qkvz.shape[0])
+        rem = int(mixed_qkvz.shape[1]) - 2 * hv * 128
+        if rem <= 0 or (rem % 256) != 0:
+            raise ValueError(
+                f"Cannot infer num_q_heads from mixed_qkvz {tuple(mixed_qkvz.shape)} and Hv={hv}"
+            )
+        hq = rem // 256 if num_q_heads is None else int(num_q_heads)
+        if hq <= 0 or rem != 256 * hq:
+            raise ValueError(
+                f"num_q_heads={hq} does not match mixed_qkvz shape {tuple(mixed_qkvz.shape)} and Hv={hv} (expected {rem // 256})"
+            )
+        q_dim = hq * 128
+        v_dim = hv * 128
+        q_t = mixed_qkvz[:, :q_dim]
+        k_t = mixed_qkvz[:, q_dim : 2 * q_dim]
+        v_t = mixed_qkvz[:, 2 * q_dim : 2 * q_dim + v_dim]
+        z_t = mixed_qkvz[:, 2 * q_dim + v_dim : 2 * q_dim + 2 * v_dim]
+        if mixed_ba is not None:
+            if mixed_ba.ndim != 2 or int(mixed_ba.shape[0]) != bsz or int(mixed_ba.shape[1]) != 2 * hv:
+                raise ValueError(
+                    f"mixed_ba expected [{bsz}, {2 * hv}], got {tuple(mixed_ba.shape)}"
+                )
+            b_t = mixed_ba[:, :hv]
+            a_t = mixed_ba[:, hv : 2 * hv]
+        else:
+            if a is None or b is None:
+                raise ValueError("Must pass mixed_ba or both a and b with mixed_qkvz")
+            a_t, b_t = a, b
+    elif mixed_qkv is not None:
+        if mixed_qkv.ndim != 2:
+            raise ValueError(f"mixed_qkv expected 2D, got {tuple(mixed_qkv.shape)}")
+        bsz = int(mixed_qkv.shape[0])
+        rem = int(mixed_qkv.shape[1]) - hv * 128
+        if rem <= 0 or (rem % 256) != 0:
+            raise ValueError(
+                f"Cannot infer num_q_heads from mixed_qkv {tuple(mixed_qkv.shape)} and Hv={hv}"
+            )
+        hq = rem // 256 if num_q_heads is None else int(num_q_heads)
+        if hq <= 0 or rem != 256 * hq:
+            raise ValueError(
+                f"num_q_heads={hq} does not match mixed_qkv shape {tuple(mixed_qkv.shape)} and Hv={hv} (expected {rem // 256})"
+            )
+        q_dim = hq * 128
+        v_dim = hv * 128
+        q_t = mixed_qkv[:, :q_dim]
+        k_t = mixed_qkv[:, q_dim : 2 * q_dim]
+        v_t = mixed_qkv[:, 2 * q_dim : 2 * q_dim + v_dim]
+        z_t = z
+        if mixed_ba is not None:
+            if mixed_ba.ndim != 2 or int(mixed_ba.shape[0]) != bsz or int(mixed_ba.shape[1]) != 2 * hv:
+                raise ValueError(
+                    f"mixed_ba expected [{bsz}, {2 * hv}], got {tuple(mixed_ba.shape)}"
+                )
+            b_t = mixed_ba[:, :hv]
+            a_t = mixed_ba[:, hv : 2 * hv]
+        else:
+            if a is None or b is None:
+                raise ValueError("Must pass mixed_ba or both a and b")
+            a_t, b_t = a, b
+    else:
+        if q is None or k is None or v is None or a is None or b is None:
+            raise ValueError(
+                "Must supply qkvzba, mixed_qkvz, mixed_qkv, or explicit q, k, v, a, b"
+            )
+        if q.ndim not in (2, 3):
+            raise ValueError(f"q must be 2D or 3D, got {tuple(q.shape)}")
+        bsz = int(q.shape[0])
+        if q.ndim == 2:
+            if int(q.shape[1]) <= 0 or (int(q.shape[1]) % 128) != 0:
+                raise ValueError(f"q expected [B, Hq * 128], got {tuple(q.shape)}")
+            inferred_hq = int(q.shape[1]) // 128
+        else:
+            inferred_hq = int(q.shape[1])
+        hq = inferred_hq if num_q_heads is None else int(num_q_heads)
+        if hq <= 0:
+            raise ValueError(f"num_q_heads must be positive, got {hq}")
+        q_t, k_t, v_t, z_t, a_t, b_t = q, k, v, z, a, b
+
+    if hq <= 0 or hv <= 0 or (hv % hq) != 0:
+        raise ValueError(f"num_value_heads={hv} must be a positive multiple of num_q_heads={hq}")
+
+    q_in, q_rs = _prep_sdec_2d_or_3d_bf16(q_t, "q", bsz, hq)
+    k_in, k_rs = _prep_sdec_2d_or_3d_bf16(k_t, "k", bsz, hq)
+    v_in, v_rs = _prep_sdec_2d_or_3d_bf16(v_t, "v", bsz, hv)
+    if z_t is not None:
+        z_in, z_rs = _prep_sdec_2d_or_3d_bf16(z_t, "z", bsz, hv)
+        z_ptr = _tensor_ptr(z_in)
+    else:
+        z_rs, z_ptr = 0, 0
+
+    a_in, a_rs, a_is_f32 = _prep_sdec_ab(a_t, "a", bsz, hv)
+    b_in, b_rs, b_is_f32 = _prep_sdec_ab(b_t, "b", bsz, hv)
+    if a_is_f32 != b_is_f32:
+        a_in = a_in.to(torch.float32).contiguous()
+        b_in = b_in.to(torch.float32).contiguous()
+        a_rs = b_rs = hv
+        a_is_f32 = True
+
+    if a_log.numel() != hv:
+        raise ValueError(f"a_log expected {hv} elements, got shape {tuple(a_log.shape)}")
+    a_log_in = (
+        a_log
+        if (a_log.dtype == torch.float32 and a_log.is_contiguous())
+        else a_log.to(torch.float32).contiguous()
+    )
+    if dt_bias.numel() != hv:
+        raise ValueError(f"dt_bias expected {hv} elements, got shape {tuple(dt_bias.shape)}")
+    if dt_bias.dtype == torch.float32:
+        dt_is_f32 = True
+        dt_in = dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()
+    elif dt_bias.dtype == torch.bfloat16:
+        dt_is_f32 = False
+        dt_in = dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()
+    else:
+        raise TypeError(f"dt_bias must be BF16 or FP32, got {dt_bias.dtype}")
+
+    flags = 0
+    if silu_activation:
+        flags |= int(HcuLaSuperDecodeFlags.CONV_SILU)
+    if use_qk_l2norm:
+        flags |= int(HcuLaSuperDecodeFlags.USE_QK_L2NORM)
+    if norm_before_gate:
+        flags |= int(HcuLaSuperDecodeFlags.NORM_BEFORE_GATE)
+    if ssm_is_bf16:
+        flags |= int(HcuLaSuperDecodeFlags.SSM_IS_BF16)
+    if a_is_f32:
+        flags |= int(HcuLaSuperDecodeFlags.AB_IS_FP32)
+    if dt_is_f32:
+        flags |= int(HcuLaSuperDecodeFlags.DT_BIAS_IS_FP32)
+
+    conv_dim = 2 * hq * 128 + hv * 128
+    cb_in = None
+    if conv_state is None or conv_weight is None:
+        flags |= int(HcuLaSuperDecodeFlags.SKIP_CONV)
+        cs_ptr = cw_ptr = cb_ptr = 0
+        cs_slot_st = cs_dim_st = cs_tok_st = cw_dim_st = cw_tok_st = 0
+        conv_width = 4
+    else:
+        if conv_state.dtype == torch.float32:
+            flags |= int(HcuLaSuperDecodeFlags.CONV_STATE_IS_FP32)
+        elif conv_state.dtype != torch.bfloat16:
+            raise TypeError(f"conv_state must be BF16 or FP32, got {conv_state.dtype}")
+        if conv_state.ndim != 3:
+            raise ValueError(
+                f"conv_state must be 3D [slots, conv_dim, W-1] or [slots, W-1, conv_dim], got {tuple(conv_state.shape)}"
+            )
+        cs_slot_st = int(conv_state.stride(0))
+        if int(conv_state.shape[1]) == conv_dim:
+            state_len = int(conv_state.shape[2])
+            cs_dim_st = int(conv_state.stride(1))
+            cs_tok_st = int(conv_state.stride(2))
+        elif int(conv_state.shape[2]) == conv_dim:
+            state_len = int(conv_state.shape[1])
+            cs_tok_st = int(conv_state.stride(1))
+            cs_dim_st = int(conv_state.stride(2))
+        else:
+            raise ValueError(
+                f"conv_state shape {tuple(conv_state.shape)} does not match conv_dim={conv_dim}"
+            )
+        cs_ptr = _tensor_ptr(conv_state)
+
+        cw = (
+            conv_weight.squeeze(1)
+            if (conv_weight.ndim == 3 and int(conv_weight.shape[1]) == 1)
+            else conv_weight
+        )
+        if cw.ndim != 2 or int(cw.shape[0]) != conv_dim:
+            raise ValueError(
+                f"conv_weight expected [{conv_dim}, W] or [{conv_dim}, 1, W], got {tuple(conv_weight.shape)}"
+            )
+        conv_width = int(cw.shape[1])
+        if state_len < conv_width - 1:
+            raise ValueError(
+                f"conv_state state_len={state_len} < conv_width-1={conv_width - 1}"
+            )
+        if cw.dtype == torch.float32:
+            flags |= int(HcuLaSuperDecodeFlags.CONV_W_IS_FP32)
+        elif cw.dtype != torch.bfloat16:
+            raise TypeError(f"conv_weight must be BF16 or FP32, got {cw.dtype}")
+        cw_dim_st = int(cw.stride(0))
+        cw_tok_st = int(cw.stride(1))
+        cw_ptr = _tensor_ptr(cw)
+
+        if conv_bias is not None:
+            if conv_bias.numel() != conv_dim:
+                raise ValueError(
+                    f"conv_bias expected {conv_dim} elements, got shape {tuple(conv_bias.shape)}"
+                )
+            if conv_bias.dtype == torch.float32:
+                flags |= int(HcuLaSuperDecodeFlags.CONV_BIAS_IS_FP32)
+            elif conv_bias.dtype != torch.bfloat16:
+                raise TypeError(f"conv_bias must be BF16 or FP32, got {conv_bias.dtype}")
+            cb_in = conv_bias if conv_bias.is_contiguous() else conv_bias.contiguous()
+            cb_ptr = _tensor_ptr(cb_in)
+        else:
+            cb_ptr = 0
+
+    nw_in = None
+    if norm_weight is not None:
+        nw_in, nw_is_f32, nw_shared = _prepare_rmsnorm_weight(norm_weight, hv)
+        if nw_is_f32:
+            flags |= int(HcuLaSuperDecodeFlags.NORM_W_IS_FP32)
+        if nw_shared:
+            flags |= int(HcuLaSuperDecodeFlags.NORM_W_SHARED)
+        nw_ptr = _tensor_ptr(nw_in)
+    else:
+        nw_ptr = 0
+
+    idx_in, idx_is_i32 = _prep_sdec_cache_indices(cache_indices, bsz)
+    if idx_is_i32:
+        flags |= int(HcuLaSuperDecodeFlags.IDX_IS_I32)
+    idx_ptr = _tensor_ptr(idx_in)
+
+    if out is not None:
+        if (
+            out.dtype != torch.bfloat16
+            or out.numel() != bsz * hv * 128
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                f"out must be contiguous BF16 with {bsz * hv * 128} elems, got {out.dtype} {tuple(out.shape)}"
+            )
+        o_buf = out
+    else:
+        o_buf = torch.empty((bsz, hv, 128), dtype=torch.bfloat16, device=q_in.device)
+
+    p: HcuLaSuperDecodeParams = lib.super_decode_params_init()
+    p.variant = int(resolved_var)
+    p.flags = int(flags)
+    p.q_ptr = _tensor_ptr(q_in)
+    p.k_ptr = _tensor_ptr(k_in)
+    p.v_ptr = _tensor_ptr(v_in)
+    p.z_ptr = z_ptr
+    p.a_ptr = _tensor_ptr(a_in)
+    p.b_ptr = _tensor_ptr(b_in)
+    p.a_log_ptr = _tensor_ptr(a_log_in)
+    p.dt_bias_ptr = _tensor_ptr(dt_in)
+    p.conv_state_ptr = cs_ptr
+    p.conv_weight_ptr = cw_ptr
+    p.conv_bias_ptr = cb_ptr
+    p.ssm_state_ptr = _tensor_ptr(pool_tensor)
+    p.norm_weight_ptr = nw_ptr
+    p.cache_indices_ptr = idx_ptr
+    p.out_ptr = _tensor_ptr(o_buf)
+    p.q_row_stride_elems = q_rs
+    p.k_row_stride_elems = k_rs
+    p.v_row_stride_elems = v_rs
+    p.z_row_stride_elems = z_rs
+    p.a_row_stride_elems = a_rs
+    p.b_row_stride_elems = b_rs
+    p.out_row_stride_elems = hv * 128
+    p.conv_state_slot_stride_elems = cs_slot_st
+    p.conv_state_dim_stride_elems = cs_dim_st
+    p.conv_state_tok_stride_elems = cs_tok_st
+    p.conv_w_dim_stride_elems = cw_dim_st
+    p.conv_w_tok_stride_elems = cw_tok_st
+    p.ssm_slot_stride_elems = ssm_slot_stride
+    p.batch_size = bsz
+    p.num_query_heads = hq
+    p.num_value_heads = hv
+    p.num_state_slots = num_slots
+    p.conv_width = conv_width
+    p.num_xcds = int(num_xcds)
+    p.scale = 0.0 if scale is None else float(scale)
+    p.l2norm_eps = float(l2norm_eps)
+    p.rms_eps = float(rms_eps)
+
+    stream_val = _resolve_stream_arg(q_in.device, stream)
+    st = lib.super_decode_run(p, stream_val)
+    _keepalive = (cb_in, nw_in, idx_in, a_log_in, dt_in)
+    del _keepalive
+    lib.check_status(st, context="hcu_la_super_decode_run")
+    return o_buf
+
+
 __all__ = [
     "bwd_op",
     "derive_total_chunks",
     "extend_inplace_op",
     "fwd_op",
+    "qk_l2norm_bwd",
+    "qk_l2norm_fwd",
     "recurrent_op",
+    "rmsnorm_gated",
+    "rmsnorm_gated_quant_fp8",
+    "super_decode",
 ]

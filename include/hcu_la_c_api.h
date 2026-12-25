@@ -61,6 +61,23 @@ enum HcuLaFlags {
     HCU_LA_FLAG_LITERAL_ZERO_SCALE      = 1u << 12  /* Treat fusion.scale == 0.0f literally instead of 1/sqrt(K) */
 };
 
+enum HcuLaSuperDecodeFlags {
+    HCU_LA_SUPER_DECODE_FLAG_NONE               = 0u,
+    HCU_LA_SUPER_DECODE_FLAG_CONV_SILU          = 1u << 0,  /* Apply SiLU after causal_conv1d_update */
+    HCU_LA_SUPER_DECODE_FLAG_USE_QK_L2NORM      = 1u << 1,  /* Fused FP32 L2-norm on post-conv Q and K */
+    HCU_LA_SUPER_DECODE_FLAG_NORM_BEFORE_GATE   = 1u << 2,  /* 1: RMSNorm(x)*SiLU(z), 0: RMSNorm(x*SiLU(z)) */
+    HCU_LA_SUPER_DECODE_FLAG_SSM_IS_BF16        = 1u << 3,  /* ssm_state_ptr [slots,Hv,V,K] is BF16 (0: FP32) */
+    HCU_LA_SUPER_DECODE_FLAG_CONV_STATE_IS_FP32 = 1u << 4,  /* conv_state_ptr is FP32 (0: BF16) */
+    HCU_LA_SUPER_DECODE_FLAG_CONV_W_IS_FP32     = 1u << 5,  /* conv_weight_ptr is FP32 (0: BF16) */
+    HCU_LA_SUPER_DECODE_FLAG_CONV_BIAS_IS_FP32  = 1u << 6,  /* conv_bias_ptr is FP32 (0: BF16) */
+    HCU_LA_SUPER_DECODE_FLAG_AB_IS_FP32         = 1u << 7,  /* a_ptr and b_ptr are FP32 (0: BF16) */
+    HCU_LA_SUPER_DECODE_FLAG_DT_BIAS_IS_FP32    = 1u << 8,  /* dt_bias_ptr is FP32 (0: BF16) */
+    HCU_LA_SUPER_DECODE_FLAG_NORM_W_IS_FP32     = 1u << 9,  /* norm_weight_ptr is FP32 (0: BF16) */
+    HCU_LA_SUPER_DECODE_FLAG_NORM_W_SHARED      = 1u << 10, /* norm_weight_ptr is [128] shared (0: [Hv,128]) */
+    HCU_LA_SUPER_DECODE_FLAG_IDX_IS_I32         = 1u << 11, /* cache_indices_ptr is int32 (0: int64) */
+    HCU_LA_SUPER_DECODE_FLAG_SKIP_CONV          = 1u << 12  /* Bypass causal_conv1d_update */
+};
+
 /*
  * Sequence & SGLang MambaPool / MambaRadixCache state-addressing topology:
  * - Supports dense [B, T_seq, ...], packed/padded varlen [1, total_tokens, ...] (`is_varlen != 0`),
@@ -239,12 +256,71 @@ typedef struct HcuLaRecurrentParams {
     void* intermediate_states_out_ptr;
 } HcuLaRecurrentParams;
 
+/*
+ * 4-in-1 Fused Recurrent Super Decode (`T = 1`, `0 B` caller workspace, HIP Graph safe):
+ * Fuses strided `in_proj` split (`q, k, v, z, a, b`) + in-place `causal_conv1d_update` (`W in {2,3,4}`)
+ * + V-first (`[num_slots, Hv, V=128, K=128]`) paged recurrent update + per-head `RMSNormGated`.
+ */
+typedef struct HcuLaSuperDecodeParams {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    HcuLaVariant variant;
+    uint32_t flags;
+
+    const void* q_ptr;
+    const void* k_ptr;
+    const void* v_ptr;
+    const void* z_ptr;
+    const void* a_ptr;
+    const void* b_ptr;
+    const float* a_log_ptr;
+    const void* dt_bias_ptr;
+    void* conv_state_ptr;
+    const void* conv_weight_ptr;
+    const void* conv_bias_ptr;
+    void* ssm_state_ptr;
+    const void* norm_weight_ptr;
+    const void* cache_indices_ptr;
+    void* out_ptr;
+
+    int64_t q_row_stride_elems;
+    int64_t k_row_stride_elems;
+    int64_t v_row_stride_elems;
+    int64_t z_row_stride_elems;
+    int64_t a_row_stride_elems;
+    int64_t b_row_stride_elems;
+    int64_t out_row_stride_elems;
+    int64_t conv_state_slot_stride_elems;
+    int64_t conv_state_dim_stride_elems;
+    int64_t conv_state_tok_stride_elems;
+    int64_t conv_w_dim_stride_elems;
+    int64_t conv_w_tok_stride_elems;
+    int64_t ssm_slot_stride_elems;
+
+    int batch_size;
+    int num_query_heads;
+    int num_value_heads;
+    int num_state_slots;
+    int conv_width;
+    int num_xcds;
+    float scale;
+    float l2norm_eps;
+    float rms_eps;
+    uint32_t reserved0;
+} HcuLaSuperDecodeParams;
+
 void        hcu_la_fwd_params_init(HcuLaFwdParams* params);
 HcuLaStatus hcu_la_fwd_validate(const HcuLaFwdParams* params);
 size_t      hcu_la_fwd_workspace_bytes(const HcuLaFwdParams* params);
 size_t      hcu_la_fwd_cp_cache_bytes(const HcuLaFwdParams* params);
 HcuLaStatus hcu_la_fwd_bind_workspace(HcuLaFwdParams* params, void* workspace, size_t workspace_bytes);
 HcuLaStatus hcu_la_fwd_run(const HcuLaFwdParams* params, hipStream_t stream);
+HcuLaStatus hcu_la_fwd_strided_run(
+                const HcuLaFwdParams* params,
+                int64_t q_row_stride_elems,
+                int64_t k_row_stride_elems,
+                int64_t v_row_stride_elems,
+                hipStream_t stream);
 
 void        hcu_la_bwd_params_init(HcuLaBwdParams* params);
 HcuLaStatus hcu_la_bwd_validate(const HcuLaBwdParams* params);
@@ -256,6 +332,73 @@ void        hcu_la_recurrent_params_init(HcuLaRecurrentParams* params);
 HcuLaStatus hcu_la_recurrent_validate(const HcuLaRecurrentParams* params);
 HcuLaStatus hcu_la_recurrent_run(const HcuLaRecurrentParams* params, hipStream_t stream);
 
+void        hcu_la_super_decode_params_init(HcuLaSuperDecodeParams* params);
+HcuLaStatus hcu_la_super_decode_validate(const HcuLaSuperDecodeParams* params);
+HcuLaStatus hcu_la_super_decode_run(const HcuLaSuperDecodeParams* params, hipStream_t stream);
+
+HcuLaStatus hcu_la_rmsnorm_gated_bf16(
+                const void* x_ptr,
+                const void* z_ptr,
+                const void* w_ptr,
+                void* y_ptr,
+                int64_t num_rows,
+                int num_heads,
+                int head_dim,
+                int w_is_fp32,
+                int w_per_head_shared,
+                int norm_before_gate,
+                float eps,
+                int64_t x_row_stride_elems,
+                int64_t z_row_stride_elems,
+                int64_t y_row_stride_elems,
+                hipStream_t stream);
+
+HcuLaStatus hcu_la_rmsnorm_gated_quant_fp8(
+                const void* x_ptr,
+                const void* z_ptr,
+                const void* w_ptr,
+                void* q_out_ptr,
+                float* scale_out_ptr,
+                int64_t num_rows,
+                int num_heads,
+                int head_dim,
+                int w_is_fp32,
+                int w_per_head_shared,
+                int norm_before_gate,
+                int fp8_is_fnuz,
+                float eps,
+                float fp8_max,
+                float min_scale,
+                int64_t x_row_stride_elems,
+                int64_t z_row_stride_elems,
+                int64_t q_row_stride_elems,
+                hipStream_t stream);
+
+HcuLaStatus hcu_la_qk_l2norm_fwd(
+                const void* q_ptr,
+                const void* k_ptr,
+                void* q_norm_ptr,
+                void* k_norm_ptr,
+                float* q_rstd_ptr,
+                float* k_rstd_ptr,
+                int64_t num_rows,
+                int num_query_heads,
+                float eps,
+                hipStream_t stream);
+
+HcuLaStatus hcu_la_qk_l2norm_bwd(
+                const void* q_norm_ptr,
+                const void* k_norm_ptr,
+                const float* q_rstd_ptr,
+                const float* k_rstd_ptr,
+                const void* dq_norm_ptr,
+                const void* dk_norm_ptr,
+                void* dq_ptr,
+                void* dk_ptr,
+                int64_t num_rows,
+                int num_query_heads,
+                hipStream_t stream);
+
 int         hcu_la_prepare_varlen_chunk_offsets(
                 const int64_t* host_cu_seqlens,
                 int num_sequences,
@@ -264,6 +407,7 @@ int         hcu_la_prepare_varlen_chunk_offsets(
                 int64_t* host_chunk_offsets_out,
                 int* total_chunks_out);
 
+void        hcu_la_release_caches(void);
 const char* hcu_la_status_string(int status);
 const char* hcu_la_variant_string(int variant);
 
@@ -274,4 +418,5 @@ static_assert(sizeof(HcuLaGateFusion) == 80, "HcuLaGateFusion C ABI size must re
 static_assert(sizeof(HcuLaFwdParams) == 344, "HcuLaFwdParams C ABI size must remain 344 bytes");
 static_assert(sizeof(HcuLaBwdParams) == 424, "HcuLaBwdParams C ABI size must remain 424 bytes");
 static_assert(sizeof(HcuLaRecurrentParams) == 288, "HcuLaRecurrentParams C ABI size must remain 288 bytes");
+static_assert(sizeof(HcuLaSuperDecodeParams) == 280, "HcuLaSuperDecodeParams C ABI size must remain 280 bytes");
 #endif

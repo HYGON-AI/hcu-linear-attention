@@ -5,10 +5,7 @@ project(hcu-linear-attention VERSION 0.1.0 LANGUAGES C CXX)
 
 option(HCU_LA_HOST_ONLY "Build pure host C11/C++17 ABI validator and unit tests without HIP device compilation" OFF)
 option(HCU_LA_BUILD_ASM_GATES "Emit gfx936/gfx938 device assembly (.asm) and run static ISA/occupancy gates" ON)
-option(HCU_LA_BUILD_TESTS "Build C/C++ API and compat verification binaries" ON)
-# Legacy FlashQLA option aliases kept for build-script compatibility
-option(BUILD_ASM "Legacy alias for HCU_LA_BUILD_ASM_GATES" ON)
-option(BUILD_TESTS "Legacy alias for HCU_LA_BUILD_TESTS" ON)
+option(HCU_LA_BUILD_TESTS "Build C/C++ API and operator verification binaries" ON)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -38,7 +35,7 @@ if (HCU_LA_HOST_ONLY)
     target_compile_definitions(hcu_linear_attn PRIVATE HCU_LA_HOST_STUB=1)
     target_compile_options(hcu_linear_attn PRIVATE -Wall -Wextra -Wdouble-promotion -Werror -fPIC)
 
-    if (HCU_LA_BUILD_TESTS AND BUILD_TESTS)
+    if (HCU_LA_BUILD_TESTS)
         add_executable(test_hcu_la_c11_header "${PROJECT_ROOT}/tests/cpp/test_hcu_la_c11_header.c")
         target_include_directories(test_hcu_la_c11_header PRIVATE "${PROJECT_INC}")
         target_compile_options(test_hcu_la_c11_header PRIVATE -Wall -Wextra -Werror -pedantic)
@@ -163,7 +160,6 @@ set(COMMON_HIP_FLAGS
     -Wdouble-promotion
     -Werror=double-promotion
     "-I${PROJECT_INC}"
-    "-I${PROJECT_INC}/compat"
     "-I${PROJECT_CSRC}"
     "-I${ROCM_INC}"
     -include "${ROCM_INC}/hip/hip_runtime.h"
@@ -181,7 +177,6 @@ set(HOST_CXX_FLAGS
     -Wdouble-promotion
     -Werror=double-promotion
     "-I${PROJECT_INC}"
-    "-I${PROJECT_INC}/compat"
     "-I${PROJECT_CSRC}"
     "-I${ROCM_INC}"
 )
@@ -197,7 +192,7 @@ file(GLOB_RECURSE ALL_HEADERS
 )
 
 set(EMIT_ASM OFF)
-if (HCU_LA_BUILD_ASM_GATES AND BUILD_ASM)
+if (HCU_LA_BUILD_ASM_GATES)
     set(EMIT_ASM ON)
 endif()
 
@@ -264,8 +259,6 @@ include("${PROJECT_CSRC}/ops/kda/sources.cmake")
 
 set(STATIC_LIB "${CMAKE_CURRENT_BINARY_DIR}/libhcu_linear_attn.a")
 set(SHARED_LIB "${CMAKE_CURRENT_BINARY_DIR}/libhcu_linear_attn.so")
-set(COMPAT_STATIC_LIB "${CMAKE_CURRENT_BINARY_DIR}/libflash_qla.a")
-set(COMPAT_SHARED_LIB "${CMAKE_CURRENT_BINARY_DIR}/libflash_qla.so")
 
 get_filename_component(_HIP_CLANG_BIN_DIR "${HIP_CLANG_COMPILER}" DIRECTORY)
 if (EXISTS "${_HIP_CLANG_BIN_DIR}/llvm-ar")
@@ -281,26 +274,24 @@ else()
 endif()
 
 add_custom_command(
-    OUTPUT "${STATIC_LIB}" "${COMPAT_STATIC_LIB}"
+    OUTPUT "${STATIC_LIB}"
     COMMAND "${LLVM_AR}" rcs "${STATIC_LIB}" ${KERNEL_OBJECTS}
-    COMMAND "${CMAKE_COMMAND}" -E create_symlink "libhcu_linear_attn.a" "${COMPAT_STATIC_LIB}"
     DEPENDS ${KERNEL_OBJECTS} ${ASM_OUTPUTS}
-    COMMENT "Archiving libhcu_linear_attn.a (+ libflash_qla.a compat link)"
+    COMMENT "Archiving libhcu_linear_attn.a"
     VERBATIM
 )
 
 add_custom_command(
-    OUTPUT "${SHARED_LIB}" "${COMPAT_SHARED_LIB}"
+    OUTPUT "${SHARED_LIB}"
     COMMAND "${HIP_CLANG_COMPILER}" --no-default-config --hip-link -shared -fPIC
             "--rocm-path=${ROCM_PATH}" "--offload-arch=gfx${GFX_VERSION}"
             ${KERNEL_OBJECTS} "-L${ROCM_PATH}/lib" "-Wl,-rpath,${ROCM_PATH}/lib" -o "${SHARED_LIB}"
-    COMMAND "${CMAKE_COMMAND}" -E create_symlink "libhcu_linear_attn.so" "${COMPAT_SHARED_LIB}"
     DEPENDS ${KERNEL_OBJECTS} ${ASM_OUTPUTS}
-    COMMENT "Linking libhcu_linear_attn.so (+ libflash_qla.so compat link)"
+    COMMENT "Linking libhcu_linear_attn.so"
     VERBATIM
 )
 
-set(LIB_ARTIFACTS "${STATIC_LIB}" "${SHARED_LIB}" "${COMPAT_STATIC_LIB}" "${COMPAT_SHARED_LIB}" ${ASM_OUTPUTS})
+set(LIB_ARTIFACTS "${STATIC_LIB}" "${SHARED_LIB}" ${ASM_OUTPUTS})
 
 if (EMIT_ASM)
     set(ISA_STAMP "${CMAKE_CURRENT_BINARY_DIR}/.gfx${GFX_VERSION}_isa_gate.stamp")
@@ -317,10 +308,8 @@ if (EMIT_ASM)
 endif()
 
 add_custom_target(hcu_linear_attn_all ALL DEPENDS ${LIB_ARTIFACTS})
-# Backwards-compatible target alias for setup.py / existing build callers
-add_custom_target(flash_qla DEPENDS hcu_linear_attn_all)
 
-if (HCU_LA_BUILD_TESTS AND BUILD_TESTS)
+if (HCU_LA_BUILD_TESTS)
     add_executable(test_hcu_la_c11_header "${PROJECT_ROOT}/tests/cpp/test_hcu_la_c11_header.c")
     target_include_directories(test_hcu_la_c11_header PRIVATE "${PROJECT_INC}")
     target_compile_options(test_hcu_la_c11_header PRIVATE -Wall -Wextra -Werror -pedantic)
@@ -347,8 +336,8 @@ if (HCU_LA_BUILD_TESTS AND BUILD_TESTS)
     add_custom_target(test_hcu_la_c_api_host_target ALL DEPENDS "${HOST_API_EXE}")
     add_dependencies(test_hcu_la_c_api_host_target hcu_linear_attn_all)
 
-    set(GDN_TEST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/obj/test_flash_qla_c_api.o")
-    set(GDN_TEST_EXE "${CMAKE_CURRENT_BINARY_DIR}/test_flash_qla_c_api")
+    set(GDN_TEST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/obj/test_gdn_e2e.o")
+    set(GDN_TEST_EXE "${CMAKE_CURRENT_BINARY_DIR}/test_gdn_e2e")
     add_custom_command(
         OUTPUT "${GDN_TEST_EXE}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/obj"
@@ -356,24 +345,24 @@ if (HCU_LA_BUILD_TESTS AND BUILD_TESTS)
                 "--rocm-path=${ROCM_PATH}" "--offload-arch=gfx${GFX_VERSION}"
                 -D__HIP_PLATFORM_AMD__
                 -DFLASHQLA_ARCH_GFX938=1 -Wno-macro-redefined -fno-fast-math -ffp-contract=off -Wdouble-promotion
-                "-I${PROJECT_INC}" "-I${PROJECT_INC}/compat" "-I${PROJECT_CSRC}"
-                "-I${PROJECT_ROOT}/tests/compat/gdn" "-I${ROCM_INC}"
+                "-I${PROJECT_INC}" "-I${PROJECT_CSRC}"
+                "-I${PROJECT_ROOT}/tests/gdn" "-I${ROCM_INC}"
                 -include "${ROCM_INC}/hip/hip_runtime.h"
                 ${GFX938_LLVM_EXTRA_FLAGS}
-                -c "${PROJECT_ROOT}/tests/compat/gdn/test_flash_qla_c_api.cpp" -o "${GDN_TEST_OBJ}"
+                -c "${PROJECT_ROOT}/tests/gdn/test_gdn_e2e.cpp" -o "${GDN_TEST_OBJ}"
         COMMAND "${HIP_CLANG_COMPILER}" --no-default-config --hip-link
                 "--rocm-path=${ROCM_PATH}" "--offload-arch=gfx${GFX_VERSION}"
                 "${GDN_TEST_OBJ}" "${STATIC_LIB}" "-L${ROCM_PATH}/lib" "-Wl,-rpath,${ROCM_PATH}/lib"
                 -o "${GDN_TEST_EXE}"
-        DEPENDS hcu_linear_attn_all "${PROJECT_ROOT}/tests/compat/gdn/test_flash_qla_c_api.cpp" "${STATIC_LIB}" ${ALL_HEADERS}
-                "${PROJECT_ROOT}/tests/compat/gdn/common/token_anchor.h"
-                "${PROJECT_ROOT}/tests/compat/gdn/common/fixture_hash_sha256.h"
-                "${PROJECT_ROOT}/tests/compat/gdn/common/sol16_domain.h"
-                "${PROJECT_ROOT}/tests/compat/gdn/common/sol16_domain.def"
-        COMMENT "Building test_flash_qla_c_api"
+        DEPENDS hcu_linear_attn_all "${PROJECT_ROOT}/tests/gdn/test_gdn_e2e.cpp" "${STATIC_LIB}" ${ALL_HEADERS}
+                "${PROJECT_ROOT}/tests/gdn/common/token_anchor.h"
+                "${PROJECT_ROOT}/tests/gdn/common/fixture_hash_sha256.h"
+                "${PROJECT_ROOT}/tests/gdn/common/sol16_domain.h"
+                "${PROJECT_ROOT}/tests/gdn/common/sol16_domain.def"
+        COMMENT "Building test_gdn_e2e"
         VERBATIM
     )
-    add_custom_target(test_flash_qla_c_api_target ALL DEPENDS "${GDN_TEST_EXE}")
+    add_custom_target(test_gdn_e2e_target ALL DEPENDS "${GDN_TEST_EXE}")
 
     set(KDA_TEST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/obj/test_kda_e2e.o")
     set(KDA_TEST_EXE "${CMAKE_CURRENT_BINARY_DIR}/test_kda_e2e")

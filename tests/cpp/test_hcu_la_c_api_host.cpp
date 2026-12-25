@@ -228,12 +228,181 @@ void test_varlen_chunk_offset_derivation() {
     assert(offsets[0] == 0 && offsets[1] == 2 && offsets[2] == 3 && offsets[3] == 5);
 }
 
+void test_unified_gdn_extensions_host() {
+    // 1. 4-in-1 SuperDecode host validation
+    HcuLaSuperDecodeParams sup;
+    hcu_la_super_decode_params_init(&sup);
+    assert(sup.struct_size == sizeof(HcuLaSuperDecodeParams));
+    assert(sup.abi_version == HCU_LA_ABI_VERSION);
+    assert(sup.variant == HCU_LA_VARIANT_GDN);
+
+    const int b = 4;
+    const int hq = 4;
+    const int hv = 8;
+    const int num_slots = 16;
+    const int conv_w = 4;
+    const int conv_dim = 2 * hq * 128 + hv * 128;
+    const int qkvzba_dim = conv_dim + hv * 128 + 2 * hv;
+    const std::uintptr_t qkvzba_base = 0x10000000ULL;
+
+    sup.batch_size = b;
+    sup.num_query_heads = hq;
+    sup.num_value_heads = hv;
+    sup.num_state_slots = num_slots;
+    sup.conv_width = conv_w;
+    sup.q_ptr = fake_ptr(qkvzba_base);
+    sup.k_ptr = fake_ptr(qkvzba_base + static_cast<std::uintptr_t>(hq * 128 * 2));
+    sup.v_ptr = fake_ptr(qkvzba_base + static_cast<std::uintptr_t>(2 * hq * 128 * 2));
+    sup.z_ptr = fake_ptr(qkvzba_base + static_cast<std::uintptr_t>(conv_dim * 2));
+    sup.b_ptr = fake_ptr(qkvzba_base + static_cast<std::uintptr_t>((conv_dim + hv * 128) * 2));
+    sup.a_ptr = fake_ptr(qkvzba_base + static_cast<std::uintptr_t>((conv_dim + hv * 128 + hv) * 2));
+    sup.a_log_ptr = static_cast<const float*>(fake_ptr(0x20000000ULL));
+    sup.dt_bias_ptr = fake_ptr(0x21000000ULL);
+    sup.conv_state_ptr = fake_ptr(0x30000000ULL);
+    sup.conv_weight_ptr = fake_ptr(0x31000000ULL);
+    sup.conv_bias_ptr = fake_ptr(0x32000000ULL);
+    sup.ssm_state_ptr = fake_ptr(0x40000000ULL);
+    sup.norm_weight_ptr = fake_ptr(0x50000000ULL);
+    sup.cache_indices_ptr = fake_ptr(0x51000000ULL);
+    sup.out_ptr = fake_ptr(0x60000000ULL);
+    sup.q_row_stride_elems = qkvzba_dim;
+    sup.k_row_stride_elems = qkvzba_dim;
+    sup.v_row_stride_elems = qkvzba_dim;
+    sup.z_row_stride_elems = qkvzba_dim;
+    sup.a_row_stride_elems = qkvzba_dim;
+    sup.b_row_stride_elems = qkvzba_dim;
+    sup.out_row_stride_elems = hv * 128;
+    sup.conv_state_slot_stride_elems = conv_dim * (conv_w - 1);
+    sup.conv_state_dim_stride_elems = conv_w - 1;
+    sup.conv_state_tok_stride_elems = 1;
+    sup.conv_w_dim_stride_elems = conv_w;
+    sup.conv_w_tok_stride_elems = 1;
+    sup.ssm_slot_stride_elems = hv * 128 * 128;
+    assert(hcu_la_super_decode_validate(&sup) == HCU_LA_STATUS_SUCCESS);
+
+    // Zero-batch run succeeds without touching device memory
+    HcuLaSuperDecodeParams sup_zero = sup;
+    sup_zero.batch_size = 0;
+    assert(hcu_la_super_decode_run(&sup_zero, nullptr) == HCU_LA_STATUS_SUCCESS);
+
+    // SKIP_CONV allows null conv_state and conv_weight
+    HcuLaSuperDecodeParams sup_skip = sup;
+    sup_skip.flags |= HCU_LA_SUPER_DECODE_FLAG_SKIP_CONV;
+    sup_skip.conv_state_ptr = nullptr;
+    sup_skip.conv_weight_ptr = nullptr;
+    assert(hcu_la_super_decode_validate(&sup_skip) == HCU_LA_STATUS_SUCCESS);
+
+    // Non-GDN variant returns UNSUPPORTED
+    HcuLaSuperDecodeParams sup_kda = sup;
+    sup_kda.variant = HCU_LA_VARIANT_KDA;
+    assert(hcu_la_super_decode_validate(&sup_kda) == HCU_LA_STATUS_UNSUPPORTED);
+
+    // Unsupported conv_width (5 -> UNSUPPORTED, 0 -> INVALID_VALUE) and overlapping out_ptr -> INVALID_VALUE
+    HcuLaSuperDecodeParams sup_bad_w = sup;
+    sup_bad_w.conv_width = 5;
+    assert(hcu_la_super_decode_validate(&sup_bad_w) == HCU_LA_STATUS_UNSUPPORTED);
+    sup_bad_w.conv_width = 0;
+    assert(hcu_la_super_decode_validate(&sup_bad_w) == HCU_LA_STATUS_INVALID_VALUE);
+
+    HcuLaSuperDecodeParams sup_overlap = sup;
+    sup_overlap.out_ptr = fake_ptr(0x40000100ULL);
+    assert(hcu_la_super_decode_validate(&sup_overlap) == HCU_LA_STATUS_INVALID_VALUE);
+
+    // 2. Strided prefill validation (hcu_la_fwd_strided_run)
+    HcuLaFwdParams fwd;
+    hcu_la_fwd_params_init(&fwd);
+    fwd.variant = HCU_LA_VARIANT_GDN;
+    fwd.topo.batch_size = 1;
+    fwd.topo.num_sequences = 1;
+    fwd.topo.num_tokens = 0;  // 0-token no-op exercises full host validation without GPU launch
+    fwd.topo.num_query_heads = 4;
+    fwd.topo.num_value_heads = 8;
+    const int64_t qkv_stride = 4 * 128 + 4 * 128 + 8 * 128;
+    assert(hcu_la_fwd_strided_run(&fwd, qkv_stride, qkv_stride, qkv_stride, nullptr) ==
+           HCU_LA_STATUS_SUCCESS);
+    // Stride smaller than Hq * 128 -> INVALID_VALUE
+    assert(hcu_la_fwd_strided_run(&fwd, 256, qkv_stride, qkv_stride, nullptr) ==
+           HCU_LA_STATUS_INVALID_VALUE);
+    // Stride not divisible by 8 -> UNSUPPORTED
+    assert(hcu_la_fwd_strided_run(&fwd, qkv_stride + 2, qkv_stride, qkv_stride, nullptr) ==
+           HCU_LA_STATUS_UNSUPPORTED);
+
+    // 3. Standalone RMSNormGated (BF16 & FP8) and Q/K L2Norm validation
+    assert(hcu_la_rmsnorm_gated_bf16(
+               nullptr, nullptr, fake_ptr(0x70000000ULL), nullptr,
+               0, 8, 128, 0, 1, 1, 1e-6f, 0, 0, 0, nullptr) == HCU_LA_STATUS_SUCCESS);
+    assert(hcu_la_rmsnorm_gated_bf16(
+               fake_ptr(0x71000000ULL), nullptr, fake_ptr(0x70000000ULL), fake_ptr(0x72000000ULL),
+               4, 8, 64, 0, 1, 1, 1e-6f, 0, 0, 0, nullptr) == HCU_LA_STATUS_UNSUPPORTED);
+    assert(hcu_la_rmsnorm_gated_bf16(
+               fake_ptr(0x71000000ULL), nullptr, fake_ptr(0x70000000ULL), fake_ptr(0x71000000ULL),
+               4, 8, 128, 0, 1, 1, 1e-6f, 0, 0, 0, nullptr) == HCU_LA_STATUS_INVALID_VALUE);
+
+    assert(hcu_la_rmsnorm_gated_quant_fp8(
+               nullptr, nullptr, fake_ptr(0x70000000ULL), nullptr, nullptr,
+               0, 8, 128, 0, 1, 1, 0, 1e-6f, 448.0f, 1e-12f, 0, 0, 0, nullptr) ==
+           HCU_LA_STATUS_SUCCESS);
+    // Overlapping q_out_ptr with scale_out_ptr -> INVALID_VALUE
+    assert(hcu_la_rmsnorm_gated_quant_fp8(
+               fake_ptr(0x71000000ULL), nullptr, fake_ptr(0x70000000ULL),
+               fake_ptr(0x73000000ULL), static_cast<float*>(fake_ptr(0x73000000ULL)),
+               4, 8, 128, 0, 1, 1, 0, 1e-6f, 448.0f, 1e-12f, 0, 0, 0, nullptr) ==
+           HCU_LA_STATUS_INVALID_VALUE);
+
+    assert(hcu_la_qk_l2norm_fwd(
+               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+               0, 4, 1e-6f, nullptr) == HCU_LA_STATUS_SUCCESS);
+    assert(hcu_la_qk_l2norm_fwd(
+               fake_ptr(0x81000000ULL), fake_ptr(0x82000000ULL),
+               fake_ptr(0x83000000ULL), fake_ptr(0x83000000ULL),  // aliasing q_norm & k_norm
+               nullptr, nullptr, 4, 4, 1e-6f, nullptr) == HCU_LA_STATUS_INVALID_VALUE);
+
+    assert(hcu_la_qk_l2norm_bwd(
+               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+               0, 4, nullptr) == HCU_LA_STATUS_SUCCESS);
+    assert(hcu_la_qk_l2norm_bwd(
+               fake_ptr(0x81000000ULL), fake_ptr(0x82000000ULL),
+               static_cast<const float*>(fake_ptr(0x83000000ULL)),
+               static_cast<const float*>(fake_ptr(0x84000000ULL)),
+               fake_ptr(0x85000000ULL), fake_ptr(0x86000000ULL),
+               fake_ptr(0x87000000ULL), fake_ptr(0x87000000ULL),  // aliasing dq & dk
+               4, 4, nullptr) == HCU_LA_STATUS_INVALID_VALUE);
+
+    // 4. 64-bit byte-span overflow guards on RMSNormGated, Q/K L2Norm, and SuperDecode
+    const int64_t huge_rows = (1LL << 60);
+    assert(hcu_la_rmsnorm_gated_bf16(
+               fake_ptr(0x71000000ULL), nullptr, fake_ptr(0x70000000ULL), fake_ptr(0x72000000ULL),
+               huge_rows, 8, 128, 0, 1, 1, 1e-6f, 0, 0, 0, nullptr) == HCU_LA_STATUS_INVALID_VALUE);
+    assert(hcu_la_rmsnorm_gated_quant_fp8(
+               fake_ptr(0x71000000ULL), nullptr, fake_ptr(0x70000000ULL),
+               fake_ptr(0x72000000ULL), static_cast<float*>(fake_ptr(0x73000000ULL)),
+               huge_rows, 8, 128, 0, 1, 1, 0, 1e-6f, 448.0f, 1e-12f, 0, 0, 0, nullptr) ==
+           HCU_LA_STATUS_INVALID_VALUE);
+    assert(hcu_la_qk_l2norm_fwd(
+               fake_ptr(0x81000000ULL), fake_ptr(0x82000000ULL),
+               fake_ptr(0x83000000ULL), fake_ptr(0x84000000ULL),
+               nullptr, nullptr, huge_rows, 4, 1e-6f, nullptr) == HCU_LA_STATUS_INVALID_VALUE);
+    assert(hcu_la_qk_l2norm_bwd(
+               fake_ptr(0x81000000ULL), fake_ptr(0x82000000ULL),
+               static_cast<const float*>(fake_ptr(0x83000000ULL)),
+               static_cast<const float*>(fake_ptr(0x84000000ULL)),
+               fake_ptr(0x85000000ULL), fake_ptr(0x86000000ULL),
+               fake_ptr(0x87000000ULL), fake_ptr(0x88000000ULL),
+               huge_rows, 4, nullptr) == HCU_LA_STATUS_INVALID_VALUE);
+    HcuLaSuperDecodeParams sup_huge_stride = sup;
+    sup_huge_stride.q_row_stride_elems = (1LL << 62);
+    assert(hcu_la_super_decode_validate(&sup_huge_stride) == HCU_LA_STATUS_INVALID_VALUE);
+
+    hcu_la_release_caches();
+}
+
 }  // namespace
 
 int main() {
     test_all_five_variants_fwd_and_bwd();
     test_sglang_extend_decode_and_target_verify();
     test_varlen_chunk_offset_derivation();
-    std::printf("[PASS] test_hcu_la_c_api_host: all 5 variants + SGLang EXTEND/DECODE/TARGET_VERIFY contracts verified.\n");
+    test_unified_gdn_extensions_host();
+    std::printf("[PASS] test_hcu_la_c_api_host: all 5 variants + SGLang EXTEND/DECODE/TARGET_VERIFY/SuperDecode contracts verified.\n");
     return 0;
 }

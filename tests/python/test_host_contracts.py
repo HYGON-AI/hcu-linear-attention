@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fast pure-host contract tests (< 2s) for HCU Linear Attention (gfx936/gfx938 C32)."""
 
+import importlib.util
 from pathlib import Path
 import struct
 import sys
@@ -10,17 +11,30 @@ import unittest
 import zlib
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-GDN_COMPAT_DIR = REPO_ROOT / "tests" / "compat" / "gdn"
+GDN_TESTS_DIR = REPO_ROOT / "tests" / "gdn"
 sys.path.insert(0, str(REPO_ROOT / "gates"))
-sys.path.insert(0, str(GDN_COMPAT_DIR / "common"))
-sys.path.insert(0, str(GDN_COMPAT_DIR / "bwd"))
-sys.path.insert(0, str(GDN_COMPAT_DIR / "fwd"))
+sys.path.insert(0, str(GDN_TESTS_DIR / "common"))
+sys.path.insert(0, str(GDN_TESTS_DIR / "bwd"))
+sys.path.insert(0, str(GDN_TESTS_DIR / "fwd"))
 
 import bwd_useful_ledger  # noqa: E402
 import check_asm_gates_gfx938  # noqa: E402
-import fp64_oracle  # noqa: E402
 import fwd_useful_ledger  # noqa: E402
 import sol16_domain  # noqa: E402
+
+FP64_ORACLE_SPEC = importlib.util.find_spec("fp64_oracle")
+FP64_ORACLE_SKIP_REASON = ""
+fp64_oracle = None
+if FP64_ORACLE_SPEC is not None:
+    try:
+        import fp64_oracle as _fp64_oracle  # noqa: E402
+
+        fp64_oracle = _fp64_oracle
+    except ModuleNotFoundError as exc:
+        if exc.name == "numpy" or (exc.name or "").startswith("numpy."):
+            FP64_ORACLE_SKIP_REASON = "numpy not installed on host"
+        else:
+            raise
 
 
 def _make_fake_device_elf(sym_name: str, code_bytes: int) -> bytes:
@@ -60,7 +74,47 @@ class HcuGfx938HostContractsTest(unittest.TestCase):
         self.assertGreater(fwd["canonical_useful_flops"], 0)
 
     def test_fp64_oracle_module_loads(self) -> None:
+        self.assertIsNotNone(
+            FP64_ORACLE_SPEC,
+            f"fp64_oracle module not found under {GDN_TESTS_DIR / 'common'}",
+        )
+        assert FP64_ORACLE_SPEC is not None
+        self.assertIsNotNone(FP64_ORACLE_SPEC.origin)
+        origin = Path(str(FP64_ORACLE_SPEC.origin))
+        self.assertTrue(origin.is_file(), f"missing fp64_oracle file at {origin}")
+        compile(origin.read_text(encoding="utf-8"), str(origin), "exec")
+        if fp64_oracle is None:
+            self.skipTest(FP64_ORACLE_SKIP_REASON or "optional dependency missing on host")
         self.assertTrue(hasattr(fp64_oracle, "__file__"))
+
+    def test_parametrize_shim_skips_cleanly_without_pytest(self) -> None:
+        saved_pytest = sys.modules.get("pytest", ...)
+        sys.modules["pytest"] = None  # type: ignore[assignment]
+        try:
+            for mod_name in (
+                "test_hip_graph_and_sglang",
+                "test_autograd_oracle",
+                "test_abi_and_fake",
+            ):
+                src_path = REPO_ROOT / "tests" / "python" / f"{mod_name}.py"
+                spec = importlib.util.spec_from_file_location(f"_shim_{mod_name}", src_path)
+                self.assertIsNotNone(spec)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+
+                @mod.pytest.mark.parametrize("a,b", [(1, 2)])
+                def _sample(a: int, b: int) -> int:
+                    return a + b
+
+                self.assertTrue(getattr(_sample, "__unittest_skip__", False))
+                with self.assertRaises(unittest.SkipTest):
+                    _sample()  # type: ignore[call-arg]
+        finally:
+            if saved_pytest is ...:
+                sys.modules.pop("pytest", None)
+            else:
+                sys.modules["pytest"] = saved_pytest  # type: ignore[assignment]
 
     def test_elf_device_symbol_size_extractor(self) -> None:
         elf = _make_fake_device_elf("fwd_chunk_fused_ho_bv128_gfx938_kernel", 23120)
