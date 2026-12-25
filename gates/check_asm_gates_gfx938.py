@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Static ISA, spill, LDS, occupancy, and ELF .text gate checker for FlashQLA gfx938/gfx936."""
+"""Static ISA, spill, LDS, occupancy, and ELF .text gate checker for hcu-linear-attention gfx938/gfx936."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ FORBIDDEN_COMMON_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     (
         "ISA-SBFE-I32",
         re.compile(r"^\s*s_bfe_i32\b"),
-        "forbidden s_bfe_i32 instruction (FlashQLA contract)",
+        "forbidden s_bfe_i32 instruction (64-bit sign-extension hazard)",
     ),
 ]
 
@@ -238,8 +238,6 @@ def _read_artifact_bytes(path: Path) -> bytes:
 def load_build_elf_code_sizes(build_dir: Path) -> dict[str, int]:
     sizes: dict[str, int] = {}
     so_path = build_dir / "libhcu_linear_attn.so"
-    if not so_path.is_file():
-        so_path = build_dir / "libflash_qla.so"
     if so_path.is_file():
         _extract_device_elf_func_sizes_from_blob(_read_artifact_bytes(so_path), sizes)
     if not sizes:
@@ -881,7 +879,7 @@ class _SelfTest(unittest.TestCase):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--build-dir", type=Path, help="Build directory containing *.asm and libhcu_linear_attn.so / libflash_qla.so")
+    ap.add_argument("--build-dir", type=Path, help="Build directory containing *.asm and libhcu_linear_attn.so")
     ap.add_argument("--arch", choices=("auto", "gfx936", "gfx938"), default="auto")
     ap.add_argument("--asm-only", action="store_true", help="Skip ELF .symtab byte-size extraction")
     ap.add_argument("--max-lds-bytes", type=int, default=HARD_LDS_LIMIT_BYTES)
@@ -932,7 +930,7 @@ def main() -> int:
         args.json_out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     print(
-        f"=== FlashQLA gfx938/gfx936 ASM Gate ({report['arch']}) : "
+        f"=== HCU Linear Attention gfx938/gfx936 ASM Gate ({report['arch']}) : "
         f"{report['kernel_count']} kernels across {report['asm_files']} TUs ==="
     )
     for name in sorted(report["kernels"]):

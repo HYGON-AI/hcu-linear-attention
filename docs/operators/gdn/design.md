@@ -2,16 +2,16 @@
 
 ## 1. Mathematical Contract
 
-Given dense or packed-varlen BF16 sequences $Q, K \in \mathbb{BF16}^{T \times H_q \times 128}$ (with optional fused FP32 L2-normalization $\hat{x} = x / \sqrt{\|x\|_2^2 + \varepsilon}$ for $\varepsilon \ge 0$), $V, dO \in \mathbb{BF16}^{T \times H_v \times 128}$, raw log-decay $g_{\text{raw}} \in \mathbb{R}^{T \times H_v}$, update rate $\beta \in \mathbb{R}^{T \times H_v}$, and optional dense or paged initial state $H_0 \in \mathbb{R}/\mathbb{BF16}^{S \times H_v \times 128 \times 128}$ (`state_v_first` $\in \{0, 1\}$, `Hv % Hq == 0`, zero-copy strided `mixed_qkv` supported):
+Given dense or packed-varlen BF16 sequences $Q, K \in \mathbb{BF16}^{T \times H_q \times 128}$ (with optional fused FP32 L2-normalization $\hat{x} = x / \sqrt{\|x\|_2^2 + \varepsilon}$ for $\varepsilon \ge 0$), $V, dO \in \mathbb{BF16}^{T \times H_v \times 128}$, raw log-decay $g_{\text{raw}} \in \mathbb{R}^{T \times H_v}$, update rate $\beta \in \mathbb{R}^{T \times H_v}$, and optional dense or paged initial state $H_0 \in \mathbb{R}/\mathbb{BF16}^{S \times H_v \times 128 \times 128}$ (`state_v_first` $\in \{0, 1\}$, `Hv % Hq == 0`, zero-copy strided `mixed_qkv` supported via `hcu_la_fwd_strided_run`):
 
 1. **Forward (Chunk-32)**: Prefix-accumulate $\ell_t = \sum_{u \le t} g_{\text{raw},u}$ and solve $(I + \operatorname{strictLower}(\operatorname{diag}(\beta) K K^T \odot \Gamma)) A = I$ in FP32, export compact causal $S_{qk} = Q K^T$, propagate $H_{\text{next}} = e^{\ell_{\text{last}}} H + K^T V_{\text{new}}$, and emit $O = \text{scale} \cdot (\operatorname{diag}(e^{\ell}) Q H + (Q K^T \odot \Gamma_{\ge}) Y)$ plus optional checkpoints (`A, g, H`, `cp_h0_ptr`, `H_T`).
 2. **Backward (Chunk-32)**: Compute exact reverse-mode gradients $(dQ, dK, dV, d\beta, dg$, optional $dH_0)$ with 3 valid checkpoint modes (`0`-saved recompute, `A+g`-only, or full `A+g+H`) and optional FP32 Q/K L2-norm VJP.
-3. **Recurrent Decode & Super Decode (`T=1`)**: Zero-LDS, zero-workspace dense/paged V-first & K-first Decode (FP32/BF16 states, optional fused raw gating), 4-in-1 Super Decode (strided split + causal `conv1d` update + paged GDN decode + `RMSNormGated`), and standalone pure-DPP `RMSNormGated` (`BF16` & `FP8`).
+3. **Recurrent Decode & Super Decode (`T=1`)**: Zero-LDS, zero-workspace dense/paged V-first & K-first Decode (FP32/BF16 states, optional fused raw gating), 4-in-1 Super Decode (`hcu_la_super_decode_run`: strided split + causal `conv1d` update + paged GDN decode + `RMSNormGated`), and standalone pure-DPP `RMSNormGated` (`BF16` & `FP8`).
 
 ## 2. Kernel Decomposition (`csrc/ops/gdn/gfx936-gfx938/`)
 
-- **Unified & Compat Dispatch (`csrc/api/hcu_la_dispatch.cpp`, `csrc/ops/gdn/gdn_dispatch.cpp`, `csrc/ops/gdn/gfx936-gfx938/flash_gfx938_api.cpp`)**:
-  - Exposes both the unified pure-C11 API (`include/hcu_la_c_api.h`) and the backwards-compatible FlashQLA C API (`include/compat/flash_qla_c_api.h`).
+- **Unified Dispatch (`csrc/api/hcu_la_dispatch.cpp`, `csrc/ops/gdn/gdn_dispatch.cpp`, `csrc/ops/gdn/gfx936-gfx938/flash_gfx938_api.cpp`)**:
+  - Exposes all GDN entrypoints strictly through the unified pure-C11 API (`include/hcu_la_c_api.h`) and unified Python package (`python/hcu_linear_attn/`), keeping internal backend helpers symbol-hidden (`-fvisibility=hidden` / `HCU_LA_GDN_INTERNAL`).
   - Generates varlen `chunk_offsets`, Auto-CP segment metadata (`build_fast_cp_meta_kernel`), and longest-document-first LPT order (`build_varlen_lpt_order_kernel`, up to `1024` docs) on device for zero-sync HIP Graph capture.
 - **Forward Prefill (`flash_fwd_ag_gfx938.cpp`, `flash_fwd_chunk_gfx938.cpp`)**:
   - Stage 1: `fwd_ag_qk_gqa1_pair_gfx938_kernel` and `fwd_ag_qk_gfx938_kernel` (`256` threads, `4 CTAs/CU`, optional fused Q/K L2Norm, 0%-conflict `plain16x32`, native `#if defined(__gfx938__)` MLS fast path).
@@ -30,10 +30,10 @@ Given dense or packed-varlen BF16 sequences $Q, K \in \mathbb{BF16}^{T \times H_
 ## 4. Synchronization & Workspace Contract
 
 - Uses standard workgroup `__syncthreads()` (`s_barrier`) and wave-level DPP/shuffle intrinsics; all `v_mmac` calls are convergent (`0` `[ISA-MMAC-DIVERGENT]`).
-- `chunk_gated_delta_rule` defaults to `save_h=False`, BWD workspace sizing shares routing with launch, `T=1` Decode uses `0 B` workspace/LDS, and cached Super Decode scratch is freed cleanly by `flash_qla_release_caches()`.
+- `chunk_gated_delta_rule` defaults to `CKPT_NONE_RECOMPUTE` (`I3`, `0 B` cross-layer saved factors), BWD workspace sizing shares routing with launch, `T=1` Decode uses `0 B` workspace/LDS, and internal cached scratch is freed cleanly by `hcu_la_release_caches()`.
 
 ## 5. Verification & Admission Gates
 
 - **Host & Python contracts**: `HCU_LA_HOST_ONLY=ON` (`ctest`), `tests/python/{test_host_contracts,test_python_wrapper,test_abi_and_fake}.py`, `gates/audit_vram_ledger.py`.
 - **Static ISA/occupancy gate**: `gates/check_asm_gates_gfx938.py --build-dir build_938 --arch gfx938` and `--arch gfx936` (CoV5 ROCm 6.3.3 & CoV6 ROCm 7).
-- **GPU numerical & Roofline suite**: `./test_flash_qla_c_api --api-check-only=1 --vram-audit=1 --self-test=1 --decode-test=1` and `tests/compat/gdn/bench_gfx938_roofline.py`.
+- **GPU numerical & Roofline suite**: `./test_gdn_e2e --api-check-only=1 --vram-audit=1 --self-test=1 --decode-test=1` and `tests/gdn/bench_gfx938_roofline.py`.

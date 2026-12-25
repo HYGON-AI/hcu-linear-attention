@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ops/gdn/gdn_dispatch.h"
 
-#include "compat/flash_qla_c_api.h"
+#include "ops/gdn/gfx936-gfx938/gdn_internal_api.h"
 
 namespace hcu_la::ops::gdn {
 namespace {
@@ -183,6 +183,30 @@ HcuLaStatus fwd_run(const HcuLaFwdParams* params, hipStream_t stream) {
     return map_status(flash_qla_fwd_paged(&fp, stream));
 }
 
+HcuLaStatus fwd_strided_run(
+    const HcuLaFwdParams* params,
+    std::int64_t q_row_stride_elems,
+    std::int64_t k_row_stride_elems,
+    std::int64_t v_row_stride_elems,
+    hipStream_t stream) {
+    const std::int64_t min_qk =
+        static_cast<std::int64_t>(params->topo.num_query_heads) * params->topo.head_dim_k;
+    const std::int64_t min_v =
+        static_cast<std::int64_t>(params->topo.num_value_heads) * params->topo.head_dim_v;
+    const std::int64_t qs = (q_row_stride_elems == min_qk) ? 0 : q_row_stride_elems;
+    const std::int64_t ks = (k_row_stride_elems == min_qk) ? 0 : k_row_stride_elems;
+    const std::int64_t vs = (v_row_stride_elems == min_v) ? 0 : v_row_stride_elems;
+    if (qs == 0 && ks == 0 && vs == 0) {
+        return fwd_run(params, stream);
+    }
+    if ((params->flags & HCU_LA_FLAG_LITERAL_ZERO_SCALE) != 0u && params->fusion.scale == 0.0f) {
+        return HCU_LA_STATUS_UNSUPPORTED;
+    }
+    FlashQlaFwdPagedParams fp;
+    build_fwd_paged_params(params, &fp);
+    return map_status(flash_qla_fwd_paged_strided(&fp, qs, ks, vs, stream));
+}
+
 std::size_t bwd_workspace_bytes(const HcuLaBwdParams* params) noexcept {
     FlashQlaBwdExParams bp;
     build_bwd_ex_params(params, &bp);
@@ -252,6 +276,136 @@ HcuLaStatus recurrent_run(const HcuLaRecurrentParams* params, hipStream_t stream
         return map_status(flash_qla_decode_paged(&dp, stream));
     }
     return HCU_LA_STATUS_UNSUPPORTED;
+}
+
+HcuLaStatus super_decode_run(const HcuLaSuperDecodeParams* params, hipStream_t stream) {
+    FlashQlaSuperDecodeParams sp;
+    flash_qla_super_decode_params_init(&sp);
+    sp.q_ptr = params->q_ptr;
+    sp.k_ptr = params->k_ptr;
+    sp.v_ptr = params->v_ptr;
+    sp.z_ptr = params->z_ptr;
+    sp.a_ptr = params->a_ptr;
+    sp.b_ptr = params->b_ptr;
+    sp.a_log_ptr = params->a_log_ptr;
+    sp.dt_bias_ptr = params->dt_bias_ptr;
+    sp.conv_state_ptr = params->conv_state_ptr;
+    sp.conv_weight_ptr = params->conv_weight_ptr;
+    sp.conv_bias_ptr = params->conv_bias_ptr;
+    sp.ssm_state_ptr = params->ssm_state_ptr;
+    sp.norm_weight_ptr = params->norm_weight_ptr;
+    sp.cache_indices_ptr = params->cache_indices_ptr;
+    sp.out_ptr = params->out_ptr;
+    sp.q_row_stride_elems = params->q_row_stride_elems;
+    sp.k_row_stride_elems = params->k_row_stride_elems;
+    sp.v_row_stride_elems = params->v_row_stride_elems;
+    sp.z_row_stride_elems = params->z_row_stride_elems;
+    sp.a_row_stride_elems = params->a_row_stride_elems;
+    sp.b_row_stride_elems = params->b_row_stride_elems;
+    sp.out_row_stride_elems = params->out_row_stride_elems;
+    sp.conv_state_slot_stride_elems = params->conv_state_slot_stride_elems;
+    sp.conv_state_dim_stride_elems = params->conv_state_dim_stride_elems;
+    sp.conv_state_tok_stride_elems = params->conv_state_tok_stride_elems;
+    sp.conv_w_dim_stride_elems = params->conv_w_dim_stride_elems;
+    sp.conv_w_tok_stride_elems = params->conv_w_tok_stride_elems;
+    sp.ssm_slot_stride_elems = params->ssm_slot_stride_elems;
+    sp.batch_size = params->batch_size;
+    sp.num_query_heads = params->num_query_heads;
+    sp.num_value_heads = params->num_value_heads;
+    sp.num_state_slots = params->num_state_slots;
+    sp.conv_width = params->conv_width;
+    sp.flags = static_cast<int>(params->flags);
+    sp.num_xcds = params->num_xcds;
+    sp.scale = params->scale;
+    sp.l2norm_eps = params->l2norm_eps;
+    sp.rms_eps = params->rms_eps;
+    return map_status(flash_qla_super_decode(&sp, stream));
+}
+
+HcuLaStatus rmsnorm_gated_bf16(
+    const void* x_ptr,
+    const void* z_ptr,
+    const void* w_ptr,
+    void* y_ptr,
+    std::int64_t num_rows,
+    int num_heads,
+    int head_dim,
+    int w_is_fp32,
+    int w_per_head_shared,
+    int norm_before_gate,
+    float eps,
+    std::int64_t x_row_stride_elems,
+    std::int64_t z_row_stride_elems,
+    std::int64_t y_row_stride_elems,
+    hipStream_t stream) {
+    return map_status(flash_qla_rmsnorm_gated_bf16(
+        x_ptr, z_ptr, w_ptr, y_ptr, num_rows, num_heads, head_dim,
+        w_is_fp32, w_per_head_shared, norm_before_gate, eps,
+        x_row_stride_elems, z_row_stride_elems, y_row_stride_elems, stream));
+}
+
+HcuLaStatus rmsnorm_gated_quant_fp8(
+    const void* x_ptr,
+    const void* z_ptr,
+    const void* w_ptr,
+    void* q_out_ptr,
+    float* scale_out_ptr,
+    std::int64_t num_rows,
+    int num_heads,
+    int head_dim,
+    int w_is_fp32,
+    int w_per_head_shared,
+    int norm_before_gate,
+    int fp8_is_fnuz,
+    float eps,
+    float fp8_max,
+    float min_scale,
+    std::int64_t x_row_stride_elems,
+    std::int64_t z_row_stride_elems,
+    std::int64_t q_row_stride_elems,
+    hipStream_t stream) {
+    return map_status(flash_qla_rmsnorm_gated_quant_fp8(
+        x_ptr, z_ptr, w_ptr, q_out_ptr, scale_out_ptr, num_rows, num_heads, head_dim,
+        w_is_fp32, w_per_head_shared, norm_before_gate, fp8_is_fnuz, eps,
+        fp8_max, min_scale, x_row_stride_elems, z_row_stride_elems, q_row_stride_elems, stream));
+}
+
+HcuLaStatus qk_l2norm_fwd(
+    const void* q_ptr,
+    const void* k_ptr,
+    void* q_norm_ptr,
+    void* k_norm_ptr,
+    float* q_rstd_ptr,
+    float* k_rstd_ptr,
+    std::int64_t num_rows,
+    int num_query_heads,
+    float eps,
+    hipStream_t stream) {
+    return map_status(flash_qla_qk_l2norm_fwd(
+        q_ptr, k_ptr, q_norm_ptr, k_norm_ptr, q_rstd_ptr, k_rstd_ptr,
+        num_rows, num_query_heads, eps, stream));
+}
+
+HcuLaStatus qk_l2norm_bwd(
+    const void* q_norm_ptr,
+    const void* k_norm_ptr,
+    const float* q_rstd_ptr,
+    const float* k_rstd_ptr,
+    const void* dq_norm_ptr,
+    const void* dk_norm_ptr,
+    void* dq_ptr,
+    void* dk_ptr,
+    std::int64_t num_rows,
+    int num_query_heads,
+    hipStream_t stream) {
+    return map_status(flash_qla_qk_l2norm_bwd(
+        q_norm_ptr, k_norm_ptr, q_rstd_ptr, k_rstd_ptr,
+        dq_norm_ptr, dk_norm_ptr, dq_ptr, dk_ptr,
+        num_rows, num_query_heads, stream));
+}
+
+void release_caches() noexcept {
+    flash_qla_release_caches();
 }
 
 }  // namespace hcu_la::ops::gdn

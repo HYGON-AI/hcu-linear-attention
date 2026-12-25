@@ -20,25 +20,59 @@ import sys
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
-import pytest
+try:
+    import pytest
+except ImportError:
+    import unittest as _unittest
+
+    class _MarkShim:
+        @staticmethod
+        def skipif(cond, reason=""):
+            return _unittest.skipIf(cond, reason)
+
+        @staticmethod
+        def parametrize(*_args, **_kwargs):
+            return _unittest.skip("pytest is required for parametrized tests")
+
+    class _PytestShim:
+        mark = _MarkShim()
+
+        @staticmethod
+        def skip(reason=""):
+            raise _unittest.SkipTest(reason)
+
+    pytest = _PytestShim()  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_ROOT = REPO_ROOT / "python"
 if str(PYTHON_ROOT) not in sys.path:
     sys.path.insert(0, str(PYTHON_ROOT))
 
-torch = pytest.importorskip("torch")
-from torch import Tensor
-
 from hcu_linear_attn._c_api import HcuLaCkptMode, HcuLaError, HcuLaStatus
-from hcu_linear_attn.fla_backend import (
-    chunk_gated_delta_rule,
-    chunk_gdp,
-    chunk_kda,
-    chunk_mamba2,
-)
 
-RUN_GPU = os.environ.get("HCU_LA_RUN_GPU_TESTS", "0") == "1" and torch.cuda.is_available()
+try:
+    import torch
+    from torch import Tensor
+
+    HAS_TORCH = True
+except ImportError:
+    torch = None  # type: ignore[assignment]
+    Tensor = object  # type: ignore[assignment,misc]
+    HAS_TORCH = False
+
+if HAS_TORCH:
+    from hcu_linear_attn.fla_backend import (
+        chunk_gated_delta_rule,
+        chunk_gdp,
+        chunk_kda,
+        chunk_mamba2,
+    )
+
+RUN_GPU = HAS_TORCH and os.environ.get("HCU_LA_RUN_GPU_TESTS", "0") == "1" and torch.cuda.is_available()
+torch_only = pytest.mark.skipif(
+    not HAS_TORCH,
+    reason="PyTorch is required for FP64 autograd oracle tests",
+)
 gpu_only = pytest.mark.skipif(
     not RUN_GPU,
     reason="GPU oracle tests require HIP/CUDA device and HCU_LA_RUN_GPU_TESTS=1",
@@ -396,6 +430,7 @@ def fp64_gdn2_reference(
 # ---------------------------------------------------------------------------
 
 
+@torch_only
 def test_fp64_oracles_gradcheck_cpu():
     """Verify our FP64 differentiable reference oracles match finite differences to 1e-6."""
     gen = torch.Generator().manual_seed(1234)
@@ -460,6 +495,7 @@ def test_fp64_oracles_gradcheck_cpu():
     )
 
 
+@torch_only
 def test_fp64_gdn2_oracle_gradcheck_and_invariants_cpu():
     """Verify GDN-2 FP64 oracle exact VJP (including active/inactive SAFE_GATE) & KDA/varlen/V-first parity."""
     gen = torch.Generator().manual_seed(202603)

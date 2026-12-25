@@ -3,8 +3,8 @@
 """High-level `fla`-compatible training entrypoints backed by `hcu_linear_attn::fwd/bwd`.
 
 Provides:
-- `chunk_gated_delta_rule` (`HCU_LA_VARIANT_GDN`)
-- `chunk_kda` (`HCU_LA_VARIANT_KDA`)
+- `chunk_gated_delta_rule` / `fused_recurrent_gated_delta_rule` (`HCU_LA_VARIANT_GDN`)
+- `chunk_kda` / `fused_recurrent_kda` (`HCU_LA_VARIANT_KDA`)
 - `chunk_mamba2` (`HCU_LA_VARIANT_MAMBA2`)
 - `chunk_gdp` (`HCU_LA_VARIANT_GDP`)
 - `chunk_gdn2` / `fused_recurrent_gdn2` (`HCU_LA_VARIANT_GDN2`)
@@ -562,9 +562,10 @@ def fused_recurrent_gdn2(
             state_out = None
             commit_final = False
     else:
-        if initial_state.ndim != 4:
+        expected_h = (b, hv, dv, dk) if state_v_first else (b, hv, dk, dv)
+        if tuple(initial_state.shape) != expected_h:
             raise ValueError(
-                f"fused_recurrent_gdn2: expected 4D initial_state [B, Hv, K/V, V/K], got {tuple(initial_state.shape)}"
+                f"fused_recurrent_gdn2: expected initial_state {expected_h}, got {tuple(initial_state.shape)}"
             )
         has_init = None
         state_in = initial_state
@@ -631,11 +632,285 @@ def fused_recurrent_gdn2(
     return o_out, ht_out
 
 
+def fused_recurrent_gated_delta_rule(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    scale: Optional[float] = None,
+    initial_state: Optional[Tensor] = None,
+    output_final_state: bool = True,
+    inplace_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+    *,
+    use_qk_l2norm: Optional[bool] = None,
+    l2norm_eps: float = 1e-6,
+    cu_seqlens: Optional[Tensor] = None,
+    state_v_first: bool = False,
+    host_cu_seqlens: Optional[Sequence[int]] = None,
+    num_xcds: int = 0,
+) -> Tuple[Tensor, Optional[Tensor]]:
+    """FLA-compatible fused recurrent GDN (`HCU_LA_VARIANT_GDN`) entrypoint.
+
+    - Dense `T == 1` inference (`no_grad`, `cu_seqlens is None`): dispatches directly to the
+      zero-workspace / zero-LDS `hcu_linear_attn::recurrent` custom op (HIP Graph safe).
+    - Training (`requires_grad=True`), varlen (`cu_seqlens is not None`), or `T > 1`: delegates
+      cleanly to `chunk_gated_delta_rule`.
+    """
+    eff_l2norm = _resolve_l2norm(use_qk_l2norm_in_kernel, use_qk_l2norm)
+    needs_grad = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+    )
+    was_3d = q.ndim == 3
+    if was_3d and cu_seqlens is None:
+        # 3D [B, Hq, 128] single-step decode convenience layout
+        q4 = q.unsqueeze(1)
+        k4 = k.unsqueeze(1)
+        v4 = v.unsqueeze(1)
+        g4 = g.unsqueeze(1) if g.ndim == 2 else g
+        b4 = beta.unsqueeze(1) if beta.ndim == 2 else beta
+        squeeze_t1 = True
+    else:
+        was_3d, q4, k4, v4, g4, b4, _w4, _z4 = _normalize_varlen_inputs(q, k, v, g, beta)
+        squeeze_t1 = False
+
+    b, t_seq, _hq, dk = q4.shape
+    hv = int(v4.shape[2])
+    dv = int(v4.shape[3])
+
+    if needs_grad or cu_seqlens is not None or t_seq != 1:
+        if inplace_final_state and needs_grad:
+            raise ValueError(
+                "fused_recurrent_gated_delta_rule: inplace_final_state=True is not supported with autograd"
+            )
+        need_ht = output_final_state or (inplace_final_state and initial_state is not None)
+        o_out, ht_out = chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=need_ht,
+            use_qk_l2norm=eff_l2norm,
+            l2norm_eps=l2norm_eps,
+            cu_seqlens=cu_seqlens,
+            state_v_first=state_v_first,
+            host_cu_seqlens=host_cu_seqlens,
+            num_xcds=num_xcds,
+        )
+        if inplace_final_state and initial_state is not None and ht_out is not None:
+            initial_state.copy_(ht_out.to(dtype=initial_state.dtype))
+            return o_out, (initial_state if output_final_state else None)
+        return o_out, (ht_out if output_final_state else None)
+
+    eff_scale, scale_flag = _resolve_scale(scale)
+    flags = scale_flag
+    if state_v_first:
+        flags |= int(HcuLaFlags.STATE_V_FIRST)
+    if eff_l2norm:
+        flags |= int(HcuLaFlags.USE_QK_L2NORM)
+
+    if initial_state is None:
+        h_shape = (b, hv, dv, dk) if state_v_first else (b, hv, dk, dv)
+        state_in = torch.zeros(h_shape, dtype=torch.float32, device=q4.device)
+        state_out: Optional[Tensor] = state_in
+    else:
+        expected_h = (b, hv, dv, dk) if state_v_first else (b, hv, dk, dv)
+        if tuple(initial_state.shape) != expected_h:
+            raise ValueError(
+                f"fused_recurrent_gated_delta_rule: expected initial_state {expected_h}, got {tuple(initial_state.shape)}"
+            )
+        state_in = initial_state
+        if inplace_final_state:
+            state_out = initial_state
+        else:
+            state_out = torch.empty(
+                tuple(initial_state.shape), dtype=initial_state.dtype, device=initial_state.device
+            )
+
+    o4 = recurrent_op(
+        q4,
+        k4,
+        v4,
+        g4,
+        b4,
+        state_in,
+        int(HcuLaVariant.GDN),
+        flags,
+        eff_scale,
+        float(l2norm_eps),
+        1.0,
+        20.0,
+        0.0,
+        1,
+        True,
+        int(num_xcds),
+        False,
+        None,
+        state_out,
+        None,
+    )
+    if squeeze_t1:
+        o_out = o4.squeeze(1)
+    else:
+        o_out = o4.squeeze(0) if was_3d else o4
+    return o_out, (state_out if output_final_state else None)
+
+
+def fused_recurrent_kda(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    scale: Optional[float] = None,
+    initial_state: Optional[Tensor] = None,
+    output_final_state: bool = True,
+    inplace_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+    *,
+    use_qk_l2norm: Optional[bool] = None,
+    l2norm_eps: float = 1e-6,
+    safe_gate: bool = False,
+    cu_seqlens: Optional[Tensor] = None,
+    state_v_first: bool = False,
+    host_cu_seqlens: Optional[Sequence[int]] = None,
+    num_xcds: int = 0,
+) -> Tuple[Tensor, Optional[Tensor]]:
+    """FLA-compatible fused recurrent KDA (`HCU_LA_VARIANT_KDA`) entrypoint.
+
+    - Dense `1 <= T <= 16` inference (`no_grad`, `cu_seqlens is None`): dispatches directly to the
+      zero-workspace / zero-LDS `hcu_linear_attn::recurrent` custom op (HIP Graph safe).
+    - Training (`requires_grad=True`), varlen (`cu_seqlens is not None`), or `T > 16`: delegates
+      cleanly to `chunk_kda`.
+    """
+    eff_l2norm = _resolve_l2norm(use_qk_l2norm_in_kernel, use_qk_l2norm)
+    needs_grad = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+    )
+    was_3d = q.ndim == 3
+    if was_3d and cu_seqlens is None:
+        q4 = q.unsqueeze(1)
+        k4 = k.unsqueeze(1)
+        v4 = v.unsqueeze(1)
+        g4 = g.unsqueeze(1) if g.ndim == 3 else g
+        b4 = beta.unsqueeze(1) if beta.ndim == 2 else beta
+        squeeze_t1 = True
+    else:
+        was_3d, q4, k4, v4, g4, b4, _w4, _z4 = _normalize_varlen_inputs(q, k, v, g, beta)
+        squeeze_t1 = False
+
+    b, t_seq, _hq, dk = q4.shape
+    hv = int(v4.shape[2])
+    dv = int(v4.shape[3])
+
+    if needs_grad or cu_seqlens is not None or t_seq < 1 or t_seq > HCU_LA_MAX_VERIFY_TOKENS:
+        if inplace_final_state and needs_grad:
+            raise ValueError("fused_recurrent_kda: inplace_final_state=True is not supported with autograd")
+        need_ht = output_final_state or (inplace_final_state and initial_state is not None)
+        o_out, ht_out = chunk_kda(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=need_ht,
+            use_qk_l2norm=eff_l2norm,
+            l2norm_eps=l2norm_eps,
+            safe_gate=safe_gate,
+            cu_seqlens=cu_seqlens,
+            state_v_first=state_v_first,
+            host_cu_seqlens=host_cu_seqlens,
+            num_xcds=num_xcds,
+        )
+        if inplace_final_state and initial_state is not None and ht_out is not None:
+            initial_state.copy_(ht_out.to(dtype=initial_state.dtype))
+            return o_out, (initial_state if output_final_state else None)
+        return o_out, (ht_out if output_final_state else None)
+
+    eff_scale, scale_flag = _resolve_scale(scale)
+    flags = scale_flag
+    if state_v_first:
+        flags |= int(HcuLaFlags.STATE_V_FIRST)
+    if eff_l2norm:
+        flags |= int(HcuLaFlags.USE_QK_L2NORM)
+    if safe_gate:
+        flags |= int(HcuLaFlags.SAFE_GATE)
+
+    if initial_state is None:
+        has_init: Optional[Tensor] = torch.zeros((b,), dtype=torch.uint8, device=q4.device)
+        state_in: Optional[Tensor] = None
+        if output_final_state or t_seq > 1:
+            h_shape = (b, hv, dv, dk) if state_v_first else (b, hv, dk, dv)
+            state_out: Optional[Tensor] = torch.empty(h_shape, dtype=torch.float32, device=q4.device)
+            commit_final = True
+        else:
+            state_out = None
+            commit_final = False
+    else:
+        expected_h = (b, hv, dv, dk) if state_v_first else (b, hv, dk, dv)
+        if tuple(initial_state.shape) != expected_h:
+            raise ValueError(
+                f"fused_recurrent_kda: expected initial_state {expected_h}, got {tuple(initial_state.shape)}"
+            )
+        has_init = None
+        state_in = initial_state
+        if inplace_final_state:
+            state_out = initial_state
+            commit_final = True
+        elif output_final_state or t_seq > 1:
+            state_out = torch.empty(
+                tuple(initial_state.shape), dtype=initial_state.dtype, device=initial_state.device
+            )
+            commit_final = True
+        else:
+            state_out = None
+            commit_final = False
+
+    o4 = recurrent_op(
+        q4,
+        k4,
+        v4,
+        g4,
+        b4,
+        state_in,
+        int(HcuLaVariant.KDA),
+        flags,
+        eff_scale,
+        float(l2norm_eps),
+        1.0,
+        20.0,
+        0.0,
+        1,
+        commit_final,
+        int(num_xcds),
+        False,
+        None,
+        state_out,
+        None,
+        None,
+        None,
+        has_init,
+    )
+    if squeeze_t1:
+        o_out = o4.squeeze(1)
+    else:
+        o_out = o4.squeeze(0) if was_3d else o4
+    return o_out, (state_out if output_final_state else None)
+
+
 __all__ = [
     "chunk_gated_delta_rule",
     "chunk_gdn2",
     "chunk_gdp",
     "chunk_kda",
     "chunk_mamba2",
+    "fused_recurrent_gated_delta_rule",
     "fused_recurrent_gdn2",
+    "fused_recurrent_kda",
 ]

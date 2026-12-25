@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
-// Standalone Torch-free verification & B200 benchmark driver for flash_qla_c_api.h.
+// Standalone Torch-free GDN verification & Roofline benchmark driver.
 
-#include "compat/flash_qla_c_api.h"
+#include "ops/gdn/gfx936-gfx938/gdn_internal_api.h"
 #include "common/token_anchor.h"
 
 #ifndef FLASHQLA_MLS_ALIGN_BYTES
@@ -693,7 +693,7 @@ void run_api_checks() {
     }
     check(std::string(flash_qla_status_string(FLASH_QLA_STATUS_SUCCESS)) == "FLASH_QLA_STATUS_SUCCESS",
           "status string");
-    std::printf("[PASS] flash_qla_c_api host contract checks (ws=%zu, cp_ws=%zu bytes)\n",
+    std::printf("[PASS] gdn internal backend host contract checks (ws=%zu, cp_ws=%zu bytes)\n",
                 ws_bytes, cp_ws_bytes);
 }
 

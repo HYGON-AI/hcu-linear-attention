@@ -9,7 +9,7 @@
 
 #pragma once
 
-#include "compat/flash_qla_c_api.h"
+#include "ops/gdn/gfx936-gfx938/gdn_internal_api.h"
 #include "ops/gdn/gfx936-gfx938/arch_dispatch.h"
 #include "ops/gdn/gfx936-gfx938/primitives_gfx938.h"
 

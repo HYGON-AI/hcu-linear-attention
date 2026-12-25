@@ -27,7 +27,7 @@ from ._c_api import (
     HcuLaVariant,
     resolve_variant,
 )
-from .ops import extend_inplace_op, recurrent_op
+from .ops import extend_inplace_op, recurrent_op, super_decode as _super_decode_op
 
 
 @dataclass
@@ -645,6 +645,76 @@ class HybridLinearAttnAdapter:
             z4,
         )
         return o4.reshape(batch_sz * tq, o4.shape[2], o4.shape[3]) if was_3d else o4
+
+    def super_decode(
+        self,
+        *,
+        ssm_states: Union[Tensor, MambaPool],
+        a_log: Optional[Tensor] = None,
+        A_log: Optional[Tensor] = None,
+        dt_bias: Tensor,
+        conv_state: Optional[Tensor] = None,
+        conv_weight: Optional[Tensor] = None,
+        conv_bias: Optional[Tensor] = None,
+        norm_weight: Optional[Tensor] = None,
+        cache_indices: Optional[Tensor] = None,
+        qkvzba: Optional[Tensor] = None,
+        mixed_qkvz: Optional[Tensor] = None,
+        mixed_ba: Optional[Tensor] = None,
+        mixed_qkv: Optional[Tensor] = None,
+        q: Optional[Tensor] = None,
+        k: Optional[Tensor] = None,
+        v: Optional[Tensor] = None,
+        z: Optional[Tensor] = None,
+        a: Optional[Tensor] = None,
+        b: Optional[Tensor] = None,
+        num_q_heads: Optional[int] = None,
+        num_v_heads: Optional[int] = None,
+        scale: Optional[float] = None,
+        silu_activation: bool = True,
+        use_qk_l2norm: Optional[bool] = None,
+        l2norm_eps: Optional[float] = None,
+        rms_eps: float = 1e-6,
+        norm_before_gate: bool = True,
+        out: Optional[Tensor] = None,
+        stream: Optional[object] = None,
+    ) -> Tensor:
+        """4-in-1 fused V-first GDN `DECODE` (`conv1d` + paged GDN + `RMSNormGated`)."""
+        eff_a_log = a_log if a_log is not None else A_log
+        if eff_a_log is None:
+            raise ValueError("super_decode requires `a_log` (or `A_log`)")
+        return _super_decode_op(
+            ssm_states=ssm_states,
+            a_log=eff_a_log,
+            dt_bias=dt_bias,
+            conv_state=conv_state,
+            conv_weight=conv_weight,
+            conv_bias=conv_bias,
+            norm_weight=norm_weight,
+            cache_indices=cache_indices,
+            qkvzba=qkvzba,
+            mixed_qkvz=mixed_qkvz,
+            mixed_ba=mixed_ba,
+            mixed_qkv=mixed_qkv,
+            q=q,
+            k=k,
+            v=v,
+            z=z,
+            a=a,
+            b=b,
+            num_q_heads=num_q_heads,
+            num_v_heads=num_v_heads,
+            scale=self.scale if scale is None else scale,
+            silu_activation=silu_activation,
+            use_qk_l2norm=self.use_qk_l2norm if use_qk_l2norm is None else use_qk_l2norm,
+            l2norm_eps=self.l2norm_eps if l2norm_eps is None else float(l2norm_eps),
+            rms_eps=rms_eps,
+            norm_before_gate=norm_before_gate,
+            variant=self.variant,
+            num_xcds=self.num_xcds,
+            out=out,
+            stream=stream,
+        )
 
 
 def extend(
