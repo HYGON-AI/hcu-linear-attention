@@ -159,9 +159,23 @@ int derive_total_chunks(const HcuLaTopology& t) noexcept {
     }
     const int cq = (t.householder_steps > 1) ? (HCU_LA_CHUNK_SIZE / t.householder_steps) : HCU_LA_CHUNK_SIZE;
     if (t.is_varlen == 0) {
+        if (t.batch_size <= 0) {
+            return 0;
+        }
         const int per_seq = t.num_tokens / t.batch_size;
         const int ch_per_seq = (per_seq + cq - 1) / cq;
         return ch_per_seq * t.batch_size;
+    }
+    if (t.host_cu_seqlens != nullptr && t.num_sequences > 0) {
+        int acc = 0;
+        for (int s = 0; s < t.num_sequences; ++s) {
+            const int64_t len = t.host_cu_seqlens[s + 1] - t.host_cu_seqlens[s];
+            if (len < 0) return 0;
+            if (len > 0) {
+                acc += static_cast<int>((len + cq - 1) / cq);
+            }
+        }
+        return acc;
     }
     // Conservative upper bound for packed varlen when host chunk count was not pre-supplied:
     return (t.num_tokens + cq - 1) / cq + t.num_sequences;
@@ -743,7 +757,36 @@ std::size_t compute_fwd_workspace_bytes(const HcuLaFwdParams* p) noexcept {
     const HcuLaTopology& t = p->topo;
     std::size_t total = 0;
 
-    // KDA / GDN-2 WDRA v4 uses 0 B workspace on dense/uniform without fused QK L2-norm;
+    if (p->variant == HCU_LA_VARIANT_KDA) {
+        // KDA fuses Q/K L2Norm and raw-gate cumsum in-kernel (0 B extra staging);
+        // matches device kda_fwd_workspace_bytes across varlen FULL_WITH_H and 2-stage AUTO_CP.
+        std::size_t bytes = 0;
+        if (t.is_varlen != 0 && p->ckpt_mode == HCU_LA_CKPT_FULL_WITH_H &&
+            t.num_sequences > 0 && t.d_chunk_offsets == nullptr) {
+            bytes += align_up(static_cast<std::size_t>(t.num_sequences + 1) * sizeof(int64_t), 256u);
+        }
+        if ((p->flags & HCU_LA_FLAG_AUTO_CP) != 0u &&
+            p->ckpt_mode == HCU_LA_CKPT_NONE_RECOMPUTE &&
+            (p->flags & (HCU_LA_FLAG_PAGED_INIT_STATE | HCU_LA_FLAG_PAGED_FINAL_STATE)) == 0u &&
+            t.is_varlen == 0 && t.d_cache_indices == nullptr && t.d_has_initial_state == nullptr &&
+            t.batch_size > 0 && t.num_value_heads > 0) {
+            const int per_seq_tokens = t.num_tokens / t.batch_size;
+            if (per_seq_tokens > 0) {
+                const int per_seq_chunks = (per_seq_tokens + HCU_LA_CHUNK_SIZE - 1) / HCU_LA_CHUNK_SIZE;
+                const int total_chunks = t.batch_size * per_seq_chunks;
+                const int bh = t.batch_size * t.num_value_heads;
+                if (per_seq_chunks >= 8 && bh <= 96 && total_chunks <= 65535) {
+                    bytes += align_up(
+                        static_cast<std::size_t>(total_chunks) *
+                            static_cast<std::size_t>(t.num_value_heads) * 34816u,
+                        256u);
+                }
+            }
+        }
+        return bytes;
+    }
+
+    // GDN-2 uses 0 B workspace on dense/uniform without fused QK L2-norm;
     // GDN / GDP allocate temporary A+g scratch when caller omits saved_factor0/1.
     if ((p->flags & HCU_LA_FLAG_USE_QK_L2NORM) != 0u) {
         const auto tok = static_cast<std::size_t>(t.num_tokens);
@@ -791,6 +834,16 @@ std::size_t compute_bwd_workspace_bytes(const HcuLaBwdParams* p) noexcept {
             const auto tok = static_cast<std::size_t>(t.num_tokens);
             const auto dk = static_cast<std::size_t>(t.head_dim_k);
             ws += align_up(tok * hq * dk * 2u, 256u) * 2u + align_up(tok * hq * 4u, 256u) * 2u;
+        }
+        if (p->variant == HCU_LA_VARIANT_KDA) {
+            if ((p->flags & HCU_LA_FLAG_FUSE_RAW_GATE) != 0u) {
+                const auto tok = static_cast<std::size_t>(t.num_tokens);
+                const auto dk = static_cast<std::size_t>(t.head_dim_k);
+                ws += align_up(tok * hv * dk * sizeof(float), 256u);
+            }
+            if (t.is_varlen != 0 && t.num_sequences > 0 && t.d_chunk_offsets == nullptr) {
+                ws += align_up(static_cast<std::size_t>(t.num_sequences + 1) * sizeof(int64_t), 256u);
+            }
         }
         return ws;
     }

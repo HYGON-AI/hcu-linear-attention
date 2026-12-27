@@ -183,7 +183,8 @@ void kda_bwd_g_cumsum_kernel(
     const int k_off = wave_id * 32;
 
     const bool use_proj = (a_log_ptr != nullptr);
-    const float neg_exp_a = use_proj ? -dev::hw_expf(dev::as_global_const<float>(a_log_ptr)[hv]) : 0.0F;
+    const float neg_exp_a =
+        use_proj ? -dev::hw_expf(fminf(dev::as_global_const<float>(a_log_ptr)[hv], 88.0F)) : 0.0F;
     const bool apply_lb = (safe_gate != 0) && (lower_bound < 0.0F);
     const std::size_t row_stride = static_cast<std::size_t>(Hv) * 128u;
     const std::size_t tok_base =
@@ -212,7 +213,7 @@ void kda_bwd_g_cumsum_kernel(
             if (apply_lb) {
                 g_val = fmaxf(g_val, lower_bound);
             }
-            g_log2 = g_val * kLog2E;
+            g_log2 = fmaxf(g_val * kLog2E, -320.0F);
         }
         const float gc = dev::scan_prefix_32(g_log2, lane);
         if (t < rows) {
@@ -2194,8 +2195,8 @@ void kda_bwd_epilogue_kernel(KdaBwdEpiArgs args) {
             __builtin_memcpy(&gv1, &gu1, 16u);
             __builtin_memcpy(&g_first_v, &gf_u, 16u);
             __builtin_memcpy(&g_last_v, &gl_u, 16u);
-            if (r >= rows) gv0 = prim::vec4_fp32{0.0F, 0.0F, 0.0F, 0.0F};
-            if (16 + r >= rows) gv1 = prim::vec4_fp32{0.0F, 0.0F, 0.0F, 0.0F};
+            if (r >= rows) gv0 = g_last_v;
+            if (16 + r >= rows) gv1 = g_last_v;
 
             const prim::vec4_fp32 dq0_0 = dev::mmac_to_contig_f32x4(dq0_m0, r, g);
             const prim::vec4_fp32 dq0_1 = dev::mmac_to_contig_f32x4(dq0_m1, r, g);

@@ -270,35 +270,41 @@ def _kda_chunk_cumsum_log2(
     g_raw: Tensor,
     is_varlen: bool,
     host_cu_seqlens: Optional[Sequence[int]] = None,
+    *,
+    safe_gate: bool = False,
+    lower_bound: float = 0.0,
 ) -> Tensor:
     """Compute transient chunk-local base-2 cumulative sum of KDA natural-log decay `g_raw`."""
     g_f32 = g_raw if g_raw.dtype == torch.float32 else g_raw.to(torch.float32)
+    if safe_gate and lower_bound < 0.0:
+        g_f32 = g_f32.clamp_min(float(lower_bound))
+    g_l2 = (g_f32 * _LOG2E).clamp_min(-320.0)
     if not is_varlen:
-        b, t, hv, k = g_f32.shape
+        b, t, hv, k = g_l2.shape
         rem = t % HCU_LA_CHUNK_SIZE
         if rem != 0:
-            g_pad = torch.nn.functional.pad(g_f32, (0, 0, 0, 0, 0, HCU_LA_CHUNK_SIZE - rem))
-            g_cum = (g_pad.view(b, -1, HCU_LA_CHUNK_SIZE, hv, k) * _LOG2E).cumsum(dim=2).view(b, -1, hv, k)
+            g_pad = torch.nn.functional.pad(g_l2, (0, 0, 0, 0, 0, HCU_LA_CHUNK_SIZE - rem))
+            g_cum = g_pad.view(b, -1, HCU_LA_CHUNK_SIZE, hv, k).cumsum(dim=2).view(b, -1, hv, k)
             return g_cum[:, :t, :, :].contiguous()
-        return (g_f32.view(b, -1, HCU_LA_CHUNK_SIZE, hv, k) * _LOG2E).cumsum(dim=2).view(b, t, hv, k).contiguous()
+        return g_l2.view(b, -1, HCU_LA_CHUNK_SIZE, hv, k).cumsum(dim=2).view(b, t, hv, k).contiguous()
 
     if host_cu_seqlens is None:
         raise ValueError("Varlen KDA backward with raw natural-log `g` requires `host_cu_seqlens`")
-    out = torch.empty_like(g_f32)
+    out = torch.empty_like(g_l2)
     for s in range(len(host_cu_seqlens) - 1):
         s0 = int(host_cu_seqlens[s])
         s1 = int(host_cu_seqlens[s + 1])
         if s1 <= s0:
             continue
-        seg = g_f32[:, s0:s1, :, :]
+        seg = g_l2[:, s0:s1, :, :]
         seg_len = s1 - s0
         rem = seg_len % HCU_LA_CHUNK_SIZE
         if rem != 0:
             seg_pad = torch.nn.functional.pad(seg, (0, 0, 0, 0, 0, HCU_LA_CHUNK_SIZE - rem))
-            seg_cum = (seg_pad.view(1, -1, HCU_LA_CHUNK_SIZE, seg.shape[2], seg.shape[3]) * _LOG2E).cumsum(dim=2)
+            seg_cum = seg_pad.view(1, -1, HCU_LA_CHUNK_SIZE, seg.shape[2], seg.shape[3]).cumsum(dim=2)
             out[:, s0:s1, :, :] = seg_cum.view(1, -1, seg.shape[2], seg.shape[3])[:, :seg_len, :, :]
         else:
-            seg_cum = (seg.view(1, -1, HCU_LA_CHUNK_SIZE, seg.shape[2], seg.shape[3]) * _LOG2E).cumsum(dim=2)
+            seg_cum = seg.view(1, -1, HCU_LA_CHUNK_SIZE, seg.shape[2], seg.shape[3]).cumsum(dim=2)
             out[:, s0:s1, :, :] = seg_cum.view(1, seg_len, seg.shape[2], seg.shape[3])
     return out.contiguous()
 
@@ -812,7 +818,13 @@ def bwd_op(
         and a_log is None
         and ((not is_varlen) or (eff_host_cu is not None))
     ):
-        decay_g_c = _kda_chunk_cumsum_log2(decay_g_c, is_varlen, eff_host_cu)
+        decay_g_c = _kda_chunk_cumsum_log2(
+            decay_g_c,
+            is_varlen,
+            eff_host_cu,
+            safe_gate=(eff_flags & int(HcuLaFlags.SAFE_GATE)) != 0,
+            lower_bound=float(lower_bound),
+        )
         eff_flags &= ~int(HcuLaFlags.FUSE_RAW_GATE)
 
     if beta is not None:

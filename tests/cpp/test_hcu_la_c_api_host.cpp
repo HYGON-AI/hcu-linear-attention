@@ -149,10 +149,45 @@ void test_sglang_extend_decode_and_target_verify() {
     ext.final_state_ptr = fake_ptr(0x30000000ULL);
 
     const size_t ext_ws = hcu_la_fwd_workspace_bytes(&ext);
-    // gfx936/gfx938 device KDA fuses Q/K L2Norm in-kernel (0 B EXTEND WS); host-only stub returns conservative bound.
-    assert(hcu_la_fwd_bind_workspace(&ext, ext_ws > 0u ? fake_ptr(0x40000000ULL) : nullptr, ext_ws) ==
-           HCU_LA_STATUS_SUCCESS);
+    // KDA fuses Q/K L2Norm and raw-gate cumsum in-kernel (strictly 0 B EXTEND workspace on both device & host stub).
+    assert(ext_ws == 0u);
+    assert(hcu_la_fwd_bind_workspace(&ext, nullptr, 0u) == HCU_LA_STATUS_SUCCESS);
     assert(hcu_la_fwd_validate(&ext) == HCU_LA_STATUS_SUCCESS);
+
+    // KDA 2-stage AUTO_CP dense I3 workspace parity (per_seq_chunks >= 8, B*Hv <= 96 -> total_chunks * Hv * 34,816 B)
+    HcuLaFwdParams kda_cp;
+    hcu_la_fwd_params_init(&kda_cp);
+    kda_cp.variant = HCU_LA_VARIANT_KDA;
+    kda_cp.ckpt_mode = HCU_LA_CKPT_NONE_RECOMPUTE;
+    kda_cp.flags = HCU_LA_FLAG_AUTO_CP | HCU_LA_FLAG_USE_QK_L2NORM | HCU_LA_FLAG_FUSE_RAW_GATE;
+    kda_cp.topo.batch_size = 2;
+    kda_cp.topo.num_sequences = 2;
+    kda_cp.topo.num_tokens = 512;  // 256 tok/seq = 8 chunks/seq -> 16 total_chunks
+    kda_cp.topo.num_query_heads = 4;
+    kda_cp.topo.num_value_heads = 8;
+    assert(hcu_la_fwd_workspace_bytes(&kda_cp) == 16u * 8u * 34816u);
+
+    // KDA varlen FULL_WITH_H without caller d_chunk_offsets allocates 256-aligned int64[S+1]
+    HcuLaFwdParams kda_vh = ext;
+    kda_vh.ckpt_mode = HCU_LA_CKPT_FULL_WITH_H;
+    kda_vh.topo.d_chunk_offsets = nullptr;
+    assert(hcu_la_fwd_workspace_bytes(&kda_vh) == 256u);
+
+    // KDA BWD with FUSE_RAW_GATE + varlen host_cu_seqlens without d_chunk_offsets matches device planner
+    const int64_t kda_cu[4] = {0, 32, 64, 96};
+    HcuLaBwdParams kda_bwd;
+    hcu_la_bwd_params_init(&kda_bwd);
+    kda_bwd.variant = HCU_LA_VARIANT_KDA;
+    kda_bwd.flags = HCU_LA_FLAG_FUSE_RAW_GATE;
+    kda_bwd.topo.batch_size = 1;
+    kda_bwd.topo.is_varlen = 1;
+    kda_bwd.topo.num_sequences = 3;
+    kda_bwd.topo.num_tokens = 96;
+    kda_bwd.topo.num_query_heads = 4;
+    kda_bwd.topo.num_value_heads = 8;
+    kda_bwd.topo.host_cu_seqlens = kda_cu;
+    kda_bwd.topo.d_cu_seqlens = static_cast<const int64_t*>(fake_ptr(0x11000000ULL));
+    assert(hcu_la_bwd_workspace_bytes(&kda_bwd) == 3u * 8u * 57344u + 96u * 8u * 128u * 4u + 256u);
 
     // Mismatched in-place BF16 vs FP32 state flags must be rejected
     HcuLaFwdParams bad_dtype_ip = ext;

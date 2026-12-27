@@ -138,14 +138,6 @@ __device__ __forceinline__ int no_licm_i32(int x) {
     return x;
 }
 
-__device__ __forceinline__ float ldexp_f32_hw(float x, int e) {
-#if defined(__gfx936__) || defined(__gfx938__)
-    return __builtin_amdgcn_ldexpf(x, e);
-#else
-    return ldexpf(x, e);
-#endif
-}
-
 __device__ __forceinline__ float rcp_f32_hw(float x) {
 #if defined(__gfx936__) || defined(__gfx938__)
     return __builtin_amdgcn_rcpf(x);

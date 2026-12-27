@@ -152,10 +152,7 @@ struct DecodePagedArgs {
 
 #if defined(__gfx936__) || defined(__gfx938__)
 
-using DecConstGlobalF2 = const __attribute__((address_space(1))) DecF2;
-using DecGlobalF2 = __attribute__((address_space(1))) DecF2;
 using DecConstGlobalF4 = const __attribute__((address_space(1))) DecF4Aligned4;
-using DecGlobalF4 = __attribute__((address_space(1))) DecF4Aligned4;
 using DecConstGlobalU2 = const __attribute__((address_space(1))) DecU2Aligned4;
 using DecGlobalU2 = __attribute__((address_space(1))) DecU2Aligned4;
 using DecConstGlobalU4 = const __attribute__((address_space(1))) DecU4Aligned4;
@@ -202,20 +199,9 @@ __device__ __forceinline__ DecF2 dec_pk_fma_f32(DecF2 a, DecF2 b, DecF2 c) {
     return out;
 }
 
-__device__ __forceinline__ float dec_sum4_f32(DecF4 x) {
-    const DecF2 s = dec_pk_add_f32(DecF2{x[0], x[1]}, DecF2{x[2], x[3]});
-    return s[0] + s[1];
-}
-
 __device__ __forceinline__ DecF4 dec_pk_mul_f32x4(DecF4 a, float b) {
     const DecF2 lo = dec_pk_mul_f32(DecF2{a[0], a[1]}, DecF2{b, b});
     const DecF2 hi = dec_pk_mul_f32(DecF2{a[2], a[3]}, DecF2{b, b});
-    return DecF4{lo[0], lo[1], hi[0], hi[1]};
-}
-
-__device__ __forceinline__ DecF4 dec_pk_mul_f32x4_vec(DecF4 a, DecF4 b) {
-    const DecF2 lo = dec_pk_mul_f32(DecF2{a[0], a[1]}, DecF2{b[0], b[1]});
-    const DecF2 hi = dec_pk_mul_f32(DecF2{a[2], a[3]}, DecF2{b[2], b[3]});
     return DecF4{lo[0], lo[1], hi[0], hi[1]};
 }
 
@@ -244,10 +230,6 @@ __device__ __forceinline__ std::uint32_t dec_pack_bf16x2_rne(float lo, float hi)
     ub += 0x7fffu + ((ub >> 16) & 1u);
     return (ua >> 16) | (ub & 0xffff0000u);
 #endif
-}
-
-__device__ __forceinline__ std::uint16_t dec_f32_to_bf16_rne(float v) {
-    return prim::f32_to_bf16_rne(v);
 }
 
 __device__ __forceinline__ std::uint16_t dec_f32_to_bf16_fast(float v) {
@@ -297,14 +279,6 @@ __device__ __forceinline__ DecF2 dec_silu_f32x2(DecF2 x) {
     return dec_pk_mul_f32(x, r);
 }
 
-__device__ __forceinline__ float dec_select_half(float s0, float s1) {
-    float out;
-    const std::uint64_t mask = 0xffffffff00000000ull;
-    asm volatile("v_cndmask_b32_e64 %0, %1, %2, %3"
-                 : "=v"(out) : "v"(s0), "v"(s1), "s"(mask));
-    return out;
-}
-
 __device__ __forceinline__ float dec_select_quad(float s0, float s1, float s2, float s3) {
     float d01, d23, out;
     const std::uint64_t m01 = 0x00000000ffff0000ull;
@@ -339,46 +313,6 @@ __device__ __forceinline__ void dec_quad16_sum_batch(
         s2[i] = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x[i]), 47));
         s3[i] = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x[i]), 63));
     }
-}
-
-template <int N>
-__device__ __forceinline__ void dec_halfwave32_sum_batch(
-    float (&x)[N], float (&s0)[N], float (&s1)[N]) {
-#pragma clang fp contract(off)
-#pragma unroll
-    for (int i = 0; i < N; ++i)
-        x[i] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x[i]), 0x111, 15, 15, true));
-#pragma unroll
-    for (int i = 0; i < N; ++i)
-        x[i] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x[i]), 0x112, 15, 15, true));
-#pragma unroll
-    for (int i = 0; i < N; ++i)
-        x[i] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x[i]), 0x114, 15, 15, true));
-#pragma unroll
-    for (int i = 0; i < N; ++i)
-        x[i] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x[i]), 0x118, 15, 15, true));
-#pragma unroll
-    for (int i = 0; i < N; ++i) {
-        const float r0 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x[i]), 15));
-        const float r1 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x[i]), 31));
-        const float r2 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x[i]), 47));
-        const float r3 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x[i]), 63));
-        s0[i] = r0 + r1;
-        s1[i] = r2 + r3;
-    }
-}
-
-__device__ __forceinline__ float dec_wave64_sum_uniform(float x) {
-#pragma clang fp contract(off)
-    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x111, 15, 15, true));
-    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x112, 15, 15, true));
-    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x114, 15, 15, true));
-    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x118, 15, 15, true));
-    const float r0 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), 15));
-    const float r1 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), 31));
-    const float r2 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), 47));
-    const float r3 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), 63));
-    return (r0 + r1) + (r2 + r3);
 }
 
 __device__ __forceinline__ float dec_sum8_lanes(float v, int lane) {

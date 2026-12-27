@@ -433,11 +433,10 @@ __device__ __forceinline__ void jump_2x_f32x4_to_contig_bf16x4(
 #endif
 }
 
-// Ultra-compact 1-MMAC 16x16 BF16 matmul using 512 B disjoint inv_b scratch:
-//   - DPP 0xB1 pairs adjacent r lanes -> ONLY 2x ds_write_b32 + 1x 0%-BC ds_read_b64 + 1x MMAC!
-//   - Zero split_f32x4, zero ds_read_m32x16, zero VGPR bloat, tiny .text (~50 insns)!
-__device__ __forceinline__ vec4_fp32 matmul_16x16_bf16_t512(
-    vec4_bf16 a_b,
+// Compact 0%-BC [16, 16] BF16 in-place transpose in 512 B disjoint inv_b scratch:
+//   - DPP 0xB1 pairs adjacent r lanes -> 2x ds_write_b32 + wait_lgkmcnt<0> + 1x ds_read_b64.
+//   - Drains ds_read_b64 before return so back-to-back hi/lo calls stay WAR-free.
+__device__ __forceinline__ vec4_bf16 transpose_16x16_bf16_t512(
     vec4_bf16 b_b,
     std::uint16_t* inv_b_512,
     int r,
@@ -470,7 +469,40 @@ __device__ __forceinline__ vec4_fp32 matmul_16x16_bf16_t512(
     prim::wait_lgkmcnt<0>();  // Intra-wave cross-lane RAW
     vec4_bf16 b_t{};
     __builtin_memcpy(&b_t, &inv_b_512[fz_blk4(r, g) * 4u], 8u);
-    const vec4_fp32 acc = dev::mmac_bf16(a_b, b_t, vec4_fp32{0.0F, 0.0F, 0.0F, 0.0F});
+    prim::wait_lgkmcnt<0>();
+    return b_t;
+}
+
+// 2-term BF16 split (hi + lo, ~14-bit mantissa) for ill-conditioned Schur inversion.
+__device__ __forceinline__ void split_f32x4_bf16_rne(
+    vec4_fp32 x, vec4_bf16& hi, vec4_bf16& lo) {
+#pragma clang fp contract(off)
+    hi = dev::pack_f32x4_bf16_rne(x);
+    const vec4_fp32 hi_f = unpack_bf16x4_f32(hi);
+    lo = dev::pack_f32x4_bf16_rne(vec4_fp32{
+        x[0] - hi_f[0], x[1] - hi_f[1], x[2] - hi_f[2], x[3] - hi_f[3]});
+}
+
+// Rolled 2-part 3-MMAC 16x16 matmul in 2-term BF16-split using 512 B disjoint inv_b scratch (0 B extra LDS).
+__device__ __forceinline__ vec4_fp32 matmul_16x16_presplit_bf16_t512(
+    vec4_bf16 a_hi,
+    vec4_bf16 a_lo,
+    vec4_bf16 b_hi,
+    vec4_bf16 b_lo,
+    std::uint16_t* inv_b_512,
+    int r,
+    int g) {
+#pragma clang fp contract(off)
+    vec4_fp32 acc{0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll 1
+    for (int part = 0; part < 2; ++part) {
+        const vec4_bf16 bt = transpose_16x16_bf16_t512(
+            (part == 0) ? b_hi : b_lo, inv_b_512, r, g);
+        acc = dev::mmac_bf16(a_hi, bt, acc);
+        if (part == 0) {
+            acc = dev::mmac_bf16(a_lo, bt, acc);
+        }
+    }
     return dev::mmac_to_contig_f32x4(acc, r, g);
 }
 
@@ -478,7 +510,7 @@ __device__ __forceinline__ vec4_fp32 matmul_16x16_bf16_t512(
 // Hybrid Exact 16x16 Triangular Inversion:
 //   - Step 1 (4x4): exact 24-bit FP32 DPP (0 LDS, 0 MMAC)
 //   - Step 2 (4x4->8x8): exact 24-bit FP32 DPP + shfl_swap + 6 bpermute (0 LDS)
-//   - Step 3 (8x8->16x16): 2x 1-MMAC matmul_16x16_bf16_t512 (512 B disjoint LDS!)
+//   - Step 3 (8x8->16x16): rolled 2-iter 2-term BF16-split 3-MMAC Schur (512 B disjoint LDS!)
 // ============================================================================
 __device__ __forceinline__ vec4_fp32 diag4_inv_dpp(
     int r4, std::uint32_t m_diag4, vec4_fp32 neg_l) {
@@ -565,38 +597,38 @@ __device__ __forceinline__ vec4_fp32 invert_16x16_diag_block_kda(
         a[3] = dev::f32_sel(m_off8, b3, a[3]);
     }
 
-    // Step 3: 8x8 -> 16x16 off-diag block via rolled 2-iter 1-MMAC matmul_16x16_bf16_t512 (512 B disjoint!)
+    // Step 3: 8x8 -> 16x16 off-diag block via rolled 2-iter 2-term BF16-split Schur (512 B disjoint!)
     const std::uint32_t m_off16 = dev::mask_eq_i32(((r >> 3) << 1) | (g >> 1), 2);
-    const vec4_bf16 a8_b = dev::pack_f32x4_bf16_rne(a);
-    const vec4_bf16 nl_off_b = dev::pack_f32x4_bf16_rne(vec4_fp32{
+    vec4_bf16 a8_hi, a8_lo;
+    split_f32x4_bf16_rne(a, a8_hi, a8_lo);
+    vec4_fp32 d16{
         dev::f32_mask(m_off16, neg_l[0]), dev::f32_mask(m_off16, neg_l[1]),
-        dev::f32_mask(m_off16, neg_l[2]), dev::f32_mask(m_off16, neg_l[3])});
-    vec4_fp32 d16{0.0F, 0.0F, 0.0F, 0.0F};
+        dev::f32_mask(m_off16, neg_l[2]), dev::f32_mask(m_off16, neg_l[3])};
 #pragma unroll 1
     for (int step = 0; step < 2; ++step) {
-        const vec4_bf16 lhs_b = (step == 0) ? a8_b : dev::pack_f32x4_bf16_rne(d16);
-        const vec4_bf16 rhs_b = (step == 0) ? nl_off_b : a8_b;
-        d16 = matmul_16x16_bf16_t512(lhs_b, rhs_b, inv_b_512, r, g);
+        vec4_bf16 d_hi, d_lo;
+        split_f32x4_bf16_rne(d16, d_hi, d_lo);
+        const vec4_bf16 lhs_hi = (step == 0) ? a8_hi : d_hi;
+        const vec4_bf16 lhs_lo = (step == 0) ? a8_lo : d_lo;
+        const vec4_bf16 rhs_hi = (step == 0) ? d_hi : a8_hi;
+        const vec4_bf16 rhs_lo = (step == 0) ? d_lo : a8_lo;
+        d16 = matmul_16x16_presplit_bf16_t512(lhs_hi, lhs_lo, rhs_hi, rhs_lo, inv_b_512, r, g);
     }
     return vec4_fp32{a[0] + d16[0], a[1] + d16[1], a[2] + d16[2], a[3] + d16[3]};
 }
 
-__device__ __forceinline__ vec4_bf16 pack_unit_lower_diag16_valid(
+__device__ __forceinline__ vec4_fp32 mask_unit_lower_diag16_valid_f32(
     vec4_fp32 v_f32, int row_base, int r, int g, int valid_rows) {
-    constexpr std::uint32_t kBf16One = 0x3F80u;
-    const vec4_bf16 vb = dev::pack_f32x4_bf16_rne(v_f32);
     const int row_g = row_base + r;
     const std::uint32_t m_valid = dev::mask_gt_i32(valid_rows, row_g);
     const int col0 = g * 4;
-    vec4_bf16 out{};
+    vec4_fp32 out{};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int c = col0 + j;
         const std::uint32_t m_lt = dev::mask_gt_i32(r, c);
         const std::uint32_t m_eq = dev::mask_eq_i32(r, c);
-        const std::uint32_t val =
-            dev::bfi_u32(m_eq, kBf16One, m_lt & static_cast<std::uint32_t>(vb[j]));
-        out[j] = static_cast<unsigned short>(m_valid & val);
+        out[j] = dev::f32_mask(m_valid, dev::f32_sel(m_eq, 1.0F, dev::f32_mask(m_lt, v_f32[j])));
     }
     return out;
 }

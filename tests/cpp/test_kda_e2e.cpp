@@ -2530,6 +2530,531 @@ void run_extend_suite(bool smoke, const std::string& filter) {
     }
 }
 
+void run_hardening_suite(const std::string& filter) {
+    // 1. High-coupling Split-BF16 Schur stress (is_cold == 0), mirroring GDN's two-tier contract:
+    //    - Tier 1 (rank1_akk_only == true, c = 127/64 = 1.984375): pure rank-1 K=(1,1,0,...,0)
+    //      verifying saved_factor1 (Akk) bit-exact unit lower-triangular structure and tight
+    //      Akk rel_l2 <= akk_tol (0.005 at g=0 matching FP64-to-BF16 floor ~0.00134 vs 0.0229 pre-fix;
+    //      0.02 at g=-0.02 with L2Norm + BF16 midpoint-quantized L ~0.0151 vs 0.1714 pre-fix).
+    //    - Tier 2 (rank1_akk_only == false, c ~ 1.8125): strongly correlated K (0.80*shared + 0.20*rand,
+    //      ||k||^2 = 2.0 or L2Norm|ALLOW_NEG_EIGVAL) verifying full end-to-end FWD+BWD O/ht/dQ/dK/dV/dH0 <= 0.02
+    //      across T=64 (FACTORS_ONLY) and T=256 (2-stage AUTO_CP).
+    struct SchurStressSubcase {
+        const char* name;
+        int T;
+        bool rank1_akk_only;
+        bool use_l2norm;
+        bool allow_neg_eigval;
+        bool auto_cp;
+        HcuLaCkptMode ckpt_mode;
+        float beta_in;
+        float g_nat_val;
+        double akk_tol;
+    };
+    const SchurStressSubcase schur_cases[] = {
+        {"FWD_schur_rank1_c198_g0_T32_akk", 32, true, false, false, false, HCU_LA_CKPT_FACTORS_ONLY, 0.9921875f, 0.0f, 0.005},
+        {"FWD_schur_rank1_c198_l2_negeig_T32_akk", 32, true, true, true, false, HCU_LA_CKPT_FACTORS_ONLY, 0.9921875f, -0.02f, 0.02},
+        {"FWD_BWD_corrK_c181_flags0_T64_factors", 64, false, false, false, false, HCU_LA_CKPT_FACTORS_ONLY, 0.90625f, -0.03f, 0.005},
+        {"FWD_corrK_c181_flags0_T256_autocp", 256, false, false, false, true, HCU_LA_CKPT_NONE_RECOMPUTE, 0.90625f, -0.03f, 0.005},
+        {"FWD_BWD_corrK_c181_l2_negeig_T64_factors", 64, false, true, true, false, HCU_LA_CKPT_FACTORS_ONLY, 0.90625f, -0.03f, 0.005},
+    };
+    for (const auto& sc : schur_cases) {
+        if (!match_filter(sc.name, filter)) continue;
+        Rng rng(7101ULL);
+        const int S = 1, T = sc.T, Hq = 2, Hv = 4;
+        const int total_chunks = T / HCU_LA_CHUNK_SIZE;
+        const std::vector<std::int64_t> cu_seqlens = {0, T};
+        const std::size_t qk_elems = static_cast<std::size_t>(T) * Hq * kK;
+        const std::size_t v_elems = static_cast<std::size_t>(T) * Hv * kV;
+        const std::size_t g_elems = static_cast<std::size_t>(T) * Hv * kK;
+        const std::size_t b_elems = static_cast<std::size_t>(T) * Hv;
+        const std::size_t h_elems = static_cast<std::size_t>(S) * Hv * kHeadElems;
+
+        std::vector<std::uint16_t> h_q(qk_elems), h_k(qk_elems, f32_to_bf16_rne(0.0f));
+        std::vector<std::uint16_t> h_v(v_elems), h_do(v_elems);
+        for (std::size_t i = 0u; i < qk_elems; ++i) h_q[i] = f32_to_bf16_rne(rng.uniform(-0.35f, 0.35f));
+        if (sc.rank1_akk_only) {
+            for (int t = 0; t < T; ++t) {
+                for (int hq = 0; hq < Hq; ++hq) {
+                    const std::size_t base = (static_cast<std::size_t>(t) * Hq + static_cast<std::size_t>(hq)) * kK;
+                    h_k[base + 0u] = f32_to_bf16_rne(1.0f);
+                    if (!sc.use_l2norm) h_k[base + 1u] = f32_to_bf16_rne(1.0f);  // ||k||^2 = 2.0 exact BF16
+                }
+            }
+        } else {
+            std::vector<float> shared_k(static_cast<std::size_t>(Hq) * kK);
+            for (float& x : shared_k) x = rng.uniform(-1.0f, 1.0f);
+            const double target_norm = sc.use_l2norm ? 1.0 : std::sqrt(2.0);
+            for (int t = 0; t < T; ++t) {
+                for (int hq = 0; hq < Hq; ++hq) {
+                    const std::size_t base = (static_cast<std::size_t>(t) * Hq + static_cast<std::size_t>(hq)) * kK;
+                    float tmp[kK];
+                    double sq = 0.0;
+                    for (int d = 0; d < kK; ++d) {
+                        tmp[d] = 0.80f * shared_k[static_cast<std::size_t>(hq) * kK + static_cast<std::size_t>(d)] +
+                                 0.20f * rng.uniform(-1.0f, 1.0f);
+                        sq += static_cast<double>(tmp[d]) * static_cast<double>(tmp[d]);
+                    }
+                    const float inv = (sq > 1e-12) ? static_cast<float>(target_norm / std::sqrt(sq)) : 0.0f;
+                    for (int d = 0; d < kK; ++d) {
+                        h_k[base + static_cast<std::size_t>(d)] = f32_to_bf16_rne(tmp[d] * inv);
+                    }
+                }
+            }
+        }
+        for (std::size_t i = 0u; i < v_elems; ++i) {
+            h_v[i] = f32_to_bf16_rne(rng.uniform(-0.35f, 0.35f));
+            h_do[i] = f32_to_bf16_rne(rng.uniform(-0.35f, 0.35f));
+        }
+        const std::vector<double> oracle_g_nat(g_elems, static_cast<double>(sc.g_nat_val));
+        const std::vector<float> h_g_cum = build_g_cum_log2(oracle_g_nat, cu_seqlens, Hv);
+        const std::uint16_t beta_bf16 = f32_to_bf16_rne(sc.beta_in);
+        const std::vector<std::uint16_t> h_beta_bf16(b_elems, beta_bf16);
+        const double eff_beta = static_cast<double>(bf16_to_f32(beta_bf16)) * (sc.allow_neg_eigval ? 2.0 : 1.0);
+        const std::vector<double> oracle_beta(b_elems, eff_beta);
+        std::vector<float> h_h0(h_elems), h_dht(h_elems);
+        for (float& x : h_h0) x = rng.uniform(-0.15f, 0.15f);
+        for (float& x : h_dht) x = rng.uniform(-0.15f, 0.15f);
+
+        KdaOracleSeqInput oin{};
+        oin.tokens = T; oin.hq = Hq; oin.hv = Hv; oin.kd = kK; oin.vd = kV;
+        oin.use_qk_l2norm = sc.use_l2norm;
+        oin.scale = static_cast<double>(static_cast<float>(kInvSqrt128));
+        oin.l2norm_eps = 1e-6;
+        oin.cu_seqlens = cu_seqlens;
+        oin.q.resize(qk_elems); oin.k.resize(qk_elems); oin.v.resize(v_elems);
+        oin.dout.resize(v_elems); oin.h0.resize(h_elems); oin.dht.resize(h_elems);
+        for (std::size_t i = 0u; i < qk_elems; ++i) {
+            oin.q[i] = static_cast<double>(bf16_to_f32(h_q[i]));
+            oin.k[i] = static_cast<double>(bf16_to_f32(h_k[i]));
+        }
+        for (std::size_t i = 0u; i < v_elems; ++i) {
+            oin.v[i] = static_cast<double>(bf16_to_f32(h_v[i]));
+            oin.dout[i] = static_cast<double>(bf16_to_f32(h_do[i]));
+        }
+        for (std::size_t i = 0u; i < h_elems; ++i) {
+            oin.h0[i] = static_cast<double>(h_h0[i]);
+            oin.dht[i] = static_cast<double>(h_dht[i]);
+        }
+        oin.g_nat = oracle_g_nat;
+        oin.beta = oracle_beta;
+        const bool want_bwd = (!sc.rank1_akk_only && sc.ckpt_mode == HCU_LA_CKPT_FACTORS_ONLY);
+        const KdaOracleOutput ref = run_fp64_kda_oracle(oin, want_bwd);
+
+        GuardedDevBuf d_q, d_k, d_v, d_gcum, d_b, d_h0, d_o, d_ht, d_f0, d_f1, d_fws;
+        d_q.allocate(qk_elems * 2u, h_q.data());
+        d_k.allocate(qk_elems * 2u, h_k.data());
+        d_v.allocate(v_elems * 2u, h_v.data());
+        d_gcum.allocate(g_elems * 4u, h_g_cum.data());
+        d_b.allocate(b_elems * 2u, h_beta_bf16.data());
+        d_h0.allocate(h_elems * 4u, h_h0.data());
+        d_o.allocate(v_elems * 2u);
+        d_ht.allocate(h_elems * 4u);
+        if (sc.ckpt_mode == HCU_LA_CKPT_FACTORS_ONLY) {
+            d_f0.allocate(static_cast<std::size_t>(T) * Hv * HCU_LA_CHUNK_SIZE * 2u);
+            d_f1.allocate(static_cast<std::size_t>(T) * Hv * HCU_LA_CHUNK_SIZE * 2u);
+        }
+
+        HcuLaFwdParams fp;
+        hcu_la_fwd_params_init(&fp);
+        fp.variant = HCU_LA_VARIANT_KDA;
+        fp.ckpt_mode = sc.ckpt_mode;
+        if (sc.use_l2norm) fp.flags |= HCU_LA_FLAG_USE_QK_L2NORM;
+        if (sc.allow_neg_eigval) fp.flags |= HCU_LA_FLAG_ALLOW_NEG_EIGVAL;
+        if (sc.auto_cp) fp.flags |= HCU_LA_FLAG_AUTO_CP;
+        fp.topo.batch_size = 1; fp.topo.num_sequences = 1;
+        fp.topo.num_tokens = T; fp.topo.total_chunks = total_chunks;
+        fp.topo.num_query_heads = Hq; fp.topo.num_value_heads = Hv;
+        fp.q_ptr = d_q.ptr(); fp.k_ptr = d_k.ptr(); fp.v_ptr = d_v.ptr();
+        fp.decay_g_ptr = d_gcum.ptr(); fp.beta_ptr = d_b.ptr();
+        fp.initial_state_ptr = d_h0.ptr();
+        fp.o_ptr = d_o.ptr(); fp.final_state_ptr = d_ht.ptr();
+        fp.saved_factor0_ptr = d_f0.ptr(); fp.saved_factor1_ptr = d_f1.ptr();
+        const std::size_t fws = hcu_la_fwd_workspace_bytes(&fp);
+        if (sc.auto_cp && fws == 0u) {
+            std::fprintf(stderr, "[FAIL] %s expected 2-stage AUTO_CP workspace > 0\n", sc.name);
+            std::exit(7);
+        }
+        if (fws > 0u) d_fws.allocate(fws);
+        LA_CHECK(hcu_la_fwd_bind_workspace(&fp, d_fws.ptr(), fws));
+
+        d_o.poison(); d_ht.poison();
+        if (sc.ckpt_mode == HCU_LA_CKPT_FACTORS_ONLY) { d_f0.poison(); d_f1.poison(); }
+        LA_CHECK(hcu_la_fwd_run(&fp, nullptr));
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto o1 = d_o.readback_and_verify_guards(sc.name, "O");
+        const auto ht1 = d_ht.readback_and_verify_guards(sc.name, "ht");
+
+        double akk_rl2 = 0.0;
+        if (sc.ckpt_mode == HCU_LA_CKPT_FACTORS_ONLY) {
+            const auto f1_bytes = d_f1.readback_and_verify_guards(sc.name, "Akk");
+            const auto* akk_u16 = reinterpret_cast<const std::uint16_t*>(f1_bytes.data());
+            const std::uint16_t bf1 = f32_to_bf16_rne(1.0f);
+            // Compute exact FP64 (I + L)^{-1} on chunk 0, head 0 (hq = 0)
+            double k_eff0[32][kK];
+            for (int i = 0; i < 32; ++i) {
+                double sq = 0.0;
+                for (int d = 0; d < kK; ++d) {
+                    k_eff0[i][d] = oin.k[static_cast<std::size_t>(i) * Hq * kK + static_cast<std::size_t>(d)];
+                    sq += k_eff0[i][d] * k_eff0[i][d];
+                }
+                if (sc.use_l2norm) {
+                    const double inv = 1.0 / std::sqrt(sq + 1e-6);
+                    for (int d = 0; d < kK; ++d) k_eff0[i][d] *= inv;
+                }
+            }
+            std::vector<double> a_ref(32u * 32u, 0.0);
+            for (int i = 0; i < 32; ++i) {
+                a_ref[static_cast<std::size_t>(i) * 32u + static_cast<std::size_t>(i)] = 1.0;
+                for (int j = 0; j < i; ++j) {
+                    double sum = 0.0;
+                    for (int m = j; m < i; ++m) {
+                        double dot = 0.0;
+                        for (int d = 0; d < kK; ++d) dot += k_eff0[i][d] * k_eff0[m][d];
+                        const double l_im = eff_beta * dot * std::exp(static_cast<double>(i - m) * sc.g_nat_val);
+                        sum += l_im * a_ref[static_cast<std::size_t>(m) * 32u + static_cast<std::size_t>(j)];
+                    }
+                    a_ref[static_cast<std::size_t>(i) * 32u + static_cast<std::size_t>(j)] = -sum;
+                }
+            }
+            double diff2 = 0.0, ref2 = 0.0;
+            for (int r = 0; r < 32; ++r) {
+                for (int c = 0; c < 32; ++c) {
+                    const std::uint16_t raw = akk_u16[(static_cast<std::size_t>(r) * Hv + 0u) * 32u + static_cast<std::size_t>(c)];
+                    if (r == c && raw != bf1) {
+                        std::fprintf(stderr, "[FAIL] %s Akk diag[%d]=0x%04x != 1.0\n", sc.name, r, unsigned(raw));
+                        std::exit(8);
+                    }
+                    if (c > r && raw != 0u) {
+                        std::fprintf(stderr, "[FAIL] %s Akk upper[%d,%d]=0x%04x != 0.0\n", sc.name, r, c, unsigned(raw));
+                        std::exit(8);
+                    }
+                    const double got = static_cast<double>(bf16_to_f32(raw));
+                    const double rv = a_ref[static_cast<std::size_t>(r) * 32u + static_cast<std::size_t>(c)];
+                    diff2 += (got - rv) * (got - rv);
+                    ref2 += rv * rv;
+                }
+            }
+            akk_rl2 = std::sqrt(diff2 / ref2);
+            if (!(akk_rl2 <= sc.akk_tol)) {
+                std::fprintf(stderr, "[FAIL] %s Akk rel_l2=%.6f > %.4f\n", sc.name, akk_rl2, sc.akk_tol);
+                std::exit(8);
+            }
+        }
+
+        if (sc.rank1_akk_only) {
+            std::printf("[PASS] %-44s Akk_rl2=%.3e (diag=1, upper=0 bit-exact) ws=%zu B\n",
+                        sc.name, akk_rl2, fws);
+            continue;
+        }
+
+        const ErrorStats st_o = compare_bf16_bytes(o1, ref.o);
+        const ErrorStats st_ht = compare_f32_bytes(ht1, ref.ht);
+        check_stats(sc.name, "O", st_o, 0.02);
+        check_stats(sc.name, "ht", st_ht, 0.02);
+
+        if (sc.ckpt_mode == HCU_LA_CKPT_FACTORS_ONLY) {
+            // Verify BWD consuming saved_factor1 (FACTORS_ONLY) passes end-to-end correlated stress gate
+            GuardedDevBuf d_do, d_dht, d_dq, d_dk, d_dv, d_dg, d_db, d_dh0, d_bws;
+            d_do.allocate(v_elems * 2u, h_do.data());
+            d_dht.allocate(h_elems * 4u, h_dht.data());
+            d_dq.allocate(qk_elems * 4u); d_dk.allocate(qk_elems * 4u);
+            d_dv.allocate(v_elems * 2u); d_dg.allocate(g_elems * 4u);
+            d_db.allocate(b_elems * 4u); d_dh0.allocate(h_elems * 4u);
+            HcuLaBwdParams bp;
+            hcu_la_bwd_params_init(&bp);
+            bp.variant = HCU_LA_VARIANT_KDA;
+            bp.ckpt_mode = HCU_LA_CKPT_FACTORS_ONLY;
+            bp.flags = fp.flags & ~static_cast<std::uint32_t>(HCU_LA_FLAG_ALLOW_NEG_EIGVAL);
+            bp.topo = fp.topo;
+            bp.q_ptr = d_q.ptr(); bp.k_ptr = d_k.ptr(); bp.v_ptr = d_v.ptr();
+            bp.decay_g_ptr = d_gcum.ptr();
+            std::vector<std::uint16_t> h_beta_eff(b_elems, f32_to_bf16_rne(static_cast<float>(eff_beta)));
+            GuardedDevBuf d_beff;
+            d_beff.allocate(b_elems * 2u, h_beta_eff.data());
+            bp.beta_ptr = sc.allow_neg_eigval ? d_beff.ptr() : d_b.ptr();
+            bp.dout_ptr = d_do.ptr(); bp.initial_state_ptr = d_h0.ptr();
+            bp.dht_ptr = static_cast<const float*>(d_dht.ptr());
+            bp.saved_factor0_ptr = d_f0.ptr(); bp.saved_factor1_ptr = d_f1.ptr();
+            bp.dq_ptr = d_dq.ptr(); bp.dk_ptr = d_dk.ptr(); bp.dv_ptr = d_dv.ptr();
+            bp.dg_ptr = static_cast<float*>(d_dg.ptr()); bp.dbeta_ptr = static_cast<float*>(d_db.ptr());
+            bp.dh0_ptr = static_cast<float*>(d_dh0.ptr());
+            bp.dqkv_is_fp32 = 1;
+            const std::size_t bws = hcu_la_bwd_workspace_bytes(&bp);
+            if (bws > 0u) d_bws.allocate(bws);
+            LA_CHECK(hcu_la_bwd_bind_workspace(&bp, d_bws.ptr(), bws));
+            LA_CHECK(hcu_la_bwd_run(&bp, nullptr));
+            HIP_CHECK(hipDeviceSynchronize());
+            check_stats(sc.name, "dQ", compare_f32_bytes(d_dq.readback_and_verify_guards(sc.name, "dQ"), ref.dq), 0.02);
+            check_stats(sc.name, "dK", compare_f32_bytes(d_dk.readback_and_verify_guards(sc.name, "dK"), ref.dk), 0.02);
+            check_stats(sc.name, "dV", compare_bf16_bytes(d_dv.readback_and_verify_guards(sc.name, "dV"), ref.dv), 0.02);
+            check_stats(sc.name, "dH0", compare_f32_bytes(d_dh0.readback_and_verify_guards(sc.name, "dH0"), ref.dh0), 0.02);
+            std::printf("[PASS] %-44s Akk_rl2=%.3e O_rms=%.3e ht_rms=%.3e ws=%zu B\n",
+                        sc.name, akk_rl2, st_o.norm_rms, st_ht.norm_rms, fws);
+        } else {
+            std::printf("[PASS] %-44s O_rms=%.3e ht_rms=%.3e ws=%zu B\n",
+                        sc.name, st_o.norm_rms, st_ht.norm_rms, fws);
+        }
+    }
+
+    // 2. Extreme unclamped FUSE_RAW_GATE (without SAFE_GATE): g_nat = -1e37f and a_log = +100.0f
+    const char* ext_name = "FWD_BWD_REC_extreme_raw_gate_unclamped_nan_free";
+    if (match_filter(ext_name, filter)) {
+        Rng rng(7202ULL);
+        const int S = 1, T = 32, Hq = 2, Hv = 2;
+        const std::vector<std::int64_t> cu_seqlens = {0, T};
+        const std::size_t qk_elems = static_cast<std::size_t>(T) * Hq * kK;
+        const std::size_t v_elems = static_cast<std::size_t>(T) * Hv * kV;
+        const std::size_t g_elems = static_cast<std::size_t>(T) * Hv * kK;
+        const std::size_t b_elems = static_cast<std::size_t>(T) * Hv;
+        const std::size_t h_elems = static_cast<std::size_t>(S) * Hv * kHeadElems;
+
+        std::vector<std::uint16_t> h_q(qk_elems), h_k(qk_elems), h_v(v_elems), h_do(v_elems), h_b(b_elems);
+        for (std::size_t i = 0u; i < qk_elems; ++i) {
+            h_q[i] = f32_to_bf16_rne(rng.uniform(-0.4f, 0.4f));
+            h_k[i] = f32_to_bf16_rne(rng.uniform(-0.4f, 0.4f));
+        }
+        for (std::size_t i = 0u; i < v_elems; ++i) {
+            h_v[i] = f32_to_bf16_rne(rng.uniform(-0.4f, 0.4f));
+            h_do[i] = f32_to_bf16_rne(rng.uniform(-0.4f, 0.4f));
+        }
+        for (std::size_t i = 0u; i < b_elems; ++i) h_b[i] = f32_to_bf16_rne(0.35f);
+
+        std::vector<float> h_g_raw(g_elems);
+        std::vector<double> oracle_g(g_elems);
+        for (int t = 0; t < T; ++t) {
+            const float gv = (t < 16) ? -1.0e37f : -0.05f;
+            for (std::size_t d = 0u; d < static_cast<std::size_t>(Hv) * kK; ++d) {
+                h_g_raw[static_cast<std::size_t>(t) * Hv * kK + d] = gv;
+                oracle_g[static_cast<std::size_t>(t) * Hv * kK + d] = static_cast<double>(gv);
+            }
+        }
+        std::vector<float> h_h0(h_elems, 0.1f), h_dht(h_elems, 0.05f);
+
+        KdaOracleSeqInput oin{};
+        oin.tokens = T; oin.hq = Hq; oin.hv = Hv; oin.kd = kK; oin.vd = kV;
+        oin.use_qk_l2norm = true;
+        oin.scale = static_cast<double>(static_cast<float>(kInvSqrt128));
+        oin.l2norm_eps = 1e-6;
+        oin.cu_seqlens = cu_seqlens;
+        oin.q.resize(qk_elems); oin.k.resize(qk_elems); oin.v.resize(v_elems); oin.dout.resize(v_elems);
+        for (std::size_t i = 0u; i < qk_elems; ++i) {
+            oin.q[i] = static_cast<double>(bf16_to_f32(h_q[i]));
+            oin.k[i] = static_cast<double>(bf16_to_f32(h_k[i]));
+        }
+        for (std::size_t i = 0u; i < v_elems; ++i) {
+            oin.v[i] = static_cast<double>(bf16_to_f32(h_v[i]));
+            oin.dout[i] = static_cast<double>(bf16_to_f32(h_do[i]));
+        }
+        oin.g_nat = oracle_g;
+        oin.beta.assign(b_elems, static_cast<double>(bf16_to_f32(h_b[0])));
+        oin.h0.assign(h_elems, 0.1);
+        oin.dht.assign(h_elems, 0.05);
+        const KdaOracleOutput ref = run_fp64_kda_oracle(oin, true);
+
+        GuardedDevBuf d_q, d_k, d_v, d_g, d_b, d_h0, d_o, d_ht;
+        d_q.allocate(qk_elems * 2u, h_q.data());
+        d_k.allocate(qk_elems * 2u, h_k.data());
+        d_v.allocate(v_elems * 2u, h_v.data());
+        d_g.allocate(g_elems * 4u, h_g_raw.data());
+        d_b.allocate(b_elems * 2u, h_b.data());
+        d_h0.allocate(h_elems * 4u, h_h0.data());
+        d_o.allocate(v_elems * 2u);
+        d_ht.allocate(h_elems * 4u);
+
+        HcuLaFwdParams fp;
+        hcu_la_fwd_params_init(&fp);
+        fp.variant = HCU_LA_VARIANT_KDA;
+        fp.ckpt_mode = HCU_LA_CKPT_NONE_RECOMPUTE;
+        fp.flags = HCU_LA_FLAG_USE_QK_L2NORM | HCU_LA_FLAG_FUSE_RAW_GATE;  // SAFE_GATE intentionally OFF!
+        fp.topo.batch_size = 1; fp.topo.num_sequences = 1;
+        fp.topo.num_tokens = T; fp.topo.total_chunks = 1;
+        fp.topo.num_query_heads = Hq; fp.topo.num_value_heads = Hv;
+        fp.q_ptr = d_q.ptr(); fp.k_ptr = d_k.ptr(); fp.v_ptr = d_v.ptr();
+        fp.decay_g_ptr = d_g.ptr(); fp.beta_ptr = d_b.ptr();
+        fp.initial_state_ptr = d_h0.ptr();
+        fp.o_ptr = d_o.ptr(); fp.final_state_ptr = d_ht.ptr();
+        LA_CHECK(hcu_la_fwd_run(&fp, nullptr));
+        HIP_CHECK(hipDeviceSynchronize());
+        const ErrorStats st_o = compare_bf16_bytes(d_o.readback_and_verify_guards(ext_name, "O"), ref.o);
+        const ErrorStats st_ht = compare_f32_bytes(d_ht.readback_and_verify_guards(ext_name, "ht"), ref.ht);
+        check_stats(ext_name, "O", st_o, 0.008);
+        check_stats(ext_name, "ht", st_ht, 0.008);
+
+        GuardedDevBuf d_do, d_dht, d_dq, d_dk, d_dv, d_dg, d_db, d_dh0, d_bws;
+        d_do.allocate(v_elems * 2u, h_do.data());
+        d_dht.allocate(h_elems * 4u, h_dht.data());
+        d_dq.allocate(qk_elems * 4u); d_dk.allocate(qk_elems * 4u);
+        d_dv.allocate(v_elems * 2u); d_dg.allocate(g_elems * 4u);
+        d_db.allocate(b_elems * 4u); d_dh0.allocate(h_elems * 4u);
+        HcuLaBwdParams bp;
+        hcu_la_bwd_params_init(&bp);
+        bp.variant = HCU_LA_VARIANT_KDA;
+        bp.ckpt_mode = HCU_LA_CKPT_NONE_RECOMPUTE;
+        bp.flags = HCU_LA_FLAG_USE_QK_L2NORM | HCU_LA_FLAG_FUSE_RAW_GATE;
+        bp.topo = fp.topo;
+        bp.q_ptr = d_q.ptr(); bp.k_ptr = d_k.ptr(); bp.v_ptr = d_v.ptr();
+        bp.decay_g_ptr = d_g.ptr(); bp.beta_ptr = d_b.ptr();
+        bp.dout_ptr = d_do.ptr(); bp.initial_state_ptr = d_h0.ptr();
+        bp.dht_ptr = static_cast<const float*>(d_dht.ptr());
+        bp.dq_ptr = d_dq.ptr(); bp.dk_ptr = d_dk.ptr(); bp.dv_ptr = d_dv.ptr();
+        bp.dg_ptr = static_cast<float*>(d_dg.ptr()); bp.dbeta_ptr = static_cast<float*>(d_db.ptr());
+        bp.dh0_ptr = static_cast<float*>(d_dh0.ptr());
+        bp.dqkv_is_fp32 = 1;
+        const std::size_t bws = hcu_la_bwd_workspace_bytes(&bp);
+        d_bws.allocate(bws);
+        LA_CHECK(hcu_la_bwd_bind_workspace(&bp, d_bws.ptr(), bws));
+        LA_CHECK(hcu_la_bwd_run(&bp, nullptr));
+        HIP_CHECK(hipDeviceSynchronize());
+        check_stats(ext_name, "dQ", compare_f32_bytes(d_dq.readback_and_verify_guards(ext_name, "dQ"), ref.dq), 0.008);
+        check_stats(ext_name, "dK", compare_f32_bytes(d_dk.readback_and_verify_guards(ext_name, "dK"), ref.dk), 0.008);
+        check_stats(ext_name, "dV", compare_bf16_bytes(d_dv.readback_and_verify_guards(ext_name, "dV"), ref.dv), 0.008);
+        check_stats(ext_name, "dG", compare_f32_bytes(d_dg.readback_and_verify_guards(ext_name, "dG"), ref.dg), 0.02);
+        check_stats(ext_name, "dBeta", compare_f32_bytes(d_db.readback_and_verify_guards(ext_name, "dBeta"), ref.dbeta), 0.02);
+        check_stats(ext_name, "dH0", compare_f32_bytes(d_dh0.readback_and_verify_guards(ext_name, "dH0"), ref.dh0), 0.008);
+
+        // Subcase B: Fused projection with a_log = +100.0f and mixed raw_a = {-100.0f, +1.0f} across FWD & DECODE
+        const std::vector<float> h_alog(Hv, 100.0f), h_dt(static_cast<std::size_t>(Hv) * kK, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            const float rv = ((t & 1) == 0) ? -100.0f : 1.0f;
+            for (std::size_t d = 0u; d < static_cast<std::size_t>(Hv) * kK; ++d) {
+                h_g_raw[static_cast<std::size_t>(t) * Hv * kK + d] = rv;
+            }
+        }
+        GuardedDevBuf d_alog, d_dt;
+        d_alog.allocate(h_alog.size() * sizeof(float), h_alog.data());
+        d_dt.allocate(h_dt.size() * sizeof(float), h_dt.data());
+        d_g.upload(h_g_raw.data());
+        fp.fusion.a_log_ptr = static_cast<const float*>(d_alog.ptr());
+        fp.fusion.dt_bias_ptr = d_dt.ptr();
+        d_o.poison(); d_ht.poison();
+        LA_CHECK(hcu_la_fwd_run(&fp, nullptr));
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto o_proj = d_o.readback_and_verify_guards(ext_name, "O_proj");
+        const auto ht_proj = d_ht.readback_and_verify_guards(ext_name, "ht_proj");
+        const auto* op_u16 = reinterpret_cast<const std::uint16_t*>(o_proj.data());
+        const auto* htp_f32 = reinterpret_cast<const float*>(ht_proj.data());
+        for (std::size_t i = 0u; i < v_elems; ++i) {
+            if (!std::isfinite(bf16_to_f32(op_u16[i]))) {
+                std::fprintf(stderr, "[FAIL] %s O_proj[%zu] non-finite\n", ext_name, i);
+                std::exit(9);
+            }
+        }
+        for (std::size_t i = 0u; i < h_elems; ++i) {
+            if (!std::isfinite(htp_f32[i])) {
+                std::fprintf(stderr, "[FAIL] %s ht_proj[%zu] non-finite\n", ext_name, i);
+                std::exit(9);
+            }
+        }
+
+        // Recurrent DECODE with a_log = +100.0f & raw_a = -100.0f (0 * (-Inf) guard)
+        const std::int32_t slot0 = 0;
+        GuardedDevBuf d_slot;
+        d_slot.allocate(sizeof(std::int32_t), &slot0);
+        HcuLaRecurrentParams rp;
+        hcu_la_recurrent_params_init(&rp);
+        rp.variant = HCU_LA_VARIANT_KDA;
+        rp.flags = HCU_LA_FLAG_PAGED_INIT_STATE | HCU_LA_FLAG_PAGED_FINAL_STATE |
+                   HCU_LA_FLAG_USE_QK_L2NORM | HCU_LA_FLAG_FUSE_RAW_GATE;
+        rp.batch_size = 1; rp.query_tokens_per_seq = 1;
+        rp.num_query_heads = Hq; rp.num_value_heads = Hv;
+        rp.num_state_slots = 1;
+        rp.d_cache_indices = d_slot.ptr();
+        rp.fusion.a_log_ptr = static_cast<const float*>(d_alog.ptr());
+        rp.fusion.dt_bias_ptr = d_dt.ptr();
+        rp.fusion.gating_input_is_fp32 = 1;
+        const std::vector<float> h_b_f32(Hv, 0.35f);
+        GuardedDevBuf d_bf32;
+        d_bf32.allocate(Hv * sizeof(float), h_b_f32.data());
+        rp.q_ptr = d_q.ptr(); rp.k_ptr = d_k.ptr(); rp.v_ptr = d_v.ptr();
+        rp.decay_g_ptr = d_g.ptr(); rp.beta_ptr = d_bf32.ptr();
+        rp.state_in_ptr = d_h0.ptr(); rp.state_out_ptr = d_ht.ptr();
+        rp.o_ptr = d_o.ptr();
+        d_o.poison(); d_ht.poison();
+        LA_CHECK(hcu_la_recurrent_run(&rp, nullptr));
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto o_dec = d_o.readback_and_verify_guards(ext_name, "O_dec");
+        const auto* od_u16 = reinterpret_cast<const std::uint16_t*>(o_dec.data());
+        for (int i = 0; i < Hv * kV; ++i) {
+            if (!std::isfinite(bf16_to_f32(od_u16[i]))) {
+                std::fprintf(stderr, "[FAIL] %s O_dec[%d] non-finite\n", ext_name, i);
+                std::exit(9);
+            }
+        }
+
+        // Subcase C: Partial tail chunk (T = 17, rows = 17 < 32) with document-boundary g_nat[0] = -1e37f
+        // and g_nat[1..16] = -0.05f (mid ~ -320.58f, |gv - mid| <= 0.58f <= 7.0f -> is_cold == 0 fast path!)
+        {
+            const int T_part = 17;
+            const std::size_t qk_p = static_cast<std::size_t>(T_part) * Hq * kK;
+            const std::size_t v_p = static_cast<std::size_t>(T_part) * Hv * kV;
+            const std::size_t g_p = static_cast<std::size_t>(T_part) * Hv * kK;
+            const std::size_t b_p = static_cast<std::size_t>(T_part) * Hv;
+            std::vector<float> h_gp(g_p);
+            std::vector<double> ora_gp(g_p);
+            for (int t = 0; t < T_part; ++t) {
+                const float gv = (t == 0) ? -1.0e37f : -0.05f;
+                for (std::size_t d = 0u; d < static_cast<std::size_t>(Hv) * kK; ++d) {
+                    h_gp[static_cast<std::size_t>(t) * Hv * kK + d] = gv;
+                    ora_gp[static_cast<std::size_t>(t) * Hv * kK + d] = static_cast<double>(gv);
+                }
+            }
+            KdaOracleSeqInput oin_p = oin;
+            oin_p.tokens = T_part;
+            oin_p.cu_seqlens = {0, T_part};
+            oin_p.q.resize(qk_p); oin_p.k.resize(qk_p);
+            oin_p.v.resize(v_p); oin_p.dout.resize(v_p);
+            oin_p.g_nat = ora_gp;
+            oin_p.beta.resize(b_p);
+            const KdaOracleOutput ref_p = run_fp64_kda_oracle(oin_p, true);
+
+            GuardedDevBuf d_gp, d_op, d_htp, d_dqp, d_dkp, d_dvp, d_dgp, d_dbp, d_dh0p, d_bwsp;
+            d_gp.allocate(g_p * 4u, h_gp.data());
+            d_op.allocate(v_p * 2u);
+            d_htp.allocate(h_elems * 4u);
+            d_dqp.allocate(qk_p * 4u); d_dkp.allocate(qk_p * 4u);
+            d_dvp.allocate(v_p * 2u); d_dgp.allocate(g_p * 4u);
+            d_dbp.allocate(b_p * 4u); d_dh0p.allocate(h_elems * 4u);
+
+            HcuLaFwdParams fp_p = fp;
+            fp_p.fusion.a_log_ptr = nullptr;
+            fp_p.fusion.dt_bias_ptr = nullptr;
+            fp_p.topo.num_tokens = T_part;
+            fp_p.topo.total_chunks = 1;
+            fp_p.decay_g_ptr = d_gp.ptr();
+            fp_p.o_ptr = d_op.ptr();
+            fp_p.final_state_ptr = d_htp.ptr();
+            d_op.poison(); d_htp.poison();
+            LA_CHECK(hcu_la_fwd_run(&fp_p, nullptr));
+            HIP_CHECK(hipDeviceSynchronize());
+            check_stats(ext_name, "O_T17", compare_bf16_bytes(d_op.readback_and_verify_guards(ext_name, "O_T17"), ref_p.o), 0.008);
+            check_stats(ext_name, "ht_T17", compare_f32_bytes(d_htp.readback_and_verify_guards(ext_name, "ht_T17"), ref_p.ht), 0.008);
+
+            HcuLaBwdParams bp_p = bp;
+            bp_p.topo = fp_p.topo;
+            bp_p.decay_g_ptr = d_gp.ptr();
+            bp_p.dq_ptr = d_dqp.ptr(); bp_p.dk_ptr = d_dkp.ptr(); bp_p.dv_ptr = d_dvp.ptr();
+            bp_p.dg_ptr = static_cast<float*>(d_dgp.ptr());
+            bp_p.dbeta_ptr = static_cast<float*>(d_dbp.ptr());
+            bp_p.dh0_ptr = static_cast<float*>(d_dh0p.ptr());
+            const std::size_t bws_p = hcu_la_bwd_workspace_bytes(&bp_p);
+            d_bwsp.allocate(bws_p);
+            LA_CHECK(hcu_la_bwd_bind_workspace(&bp_p, d_bwsp.ptr(), bws_p));
+            d_dqp.poison(); d_dkp.poison(); d_dvp.poison(); d_dgp.poison(); d_dbp.poison(); d_dh0p.poison();
+            LA_CHECK(hcu_la_bwd_run(&bp_p, nullptr));
+            HIP_CHECK(hipDeviceSynchronize());
+            check_stats(ext_name, "dQ_T17", compare_f32_bytes(d_dqp.readback_and_verify_guards(ext_name, "dQ_T17"), ref_p.dq), 0.008);
+            check_stats(ext_name, "dK_T17", compare_f32_bytes(d_dkp.readback_and_verify_guards(ext_name, "dK_T17"), ref_p.dk), 0.008);
+            check_stats(ext_name, "dV_T17", compare_bf16_bytes(d_dvp.readback_and_verify_guards(ext_name, "dV_T17"), ref_p.dv), 0.008);
+            check_stats(ext_name, "dG_T17", compare_f32_bytes(d_dgp.readback_and_verify_guards(ext_name, "dG_T17"), ref_p.dg), 0.02);
+            check_stats(ext_name, "dBeta_T17", compare_f32_bytes(d_dbp.readback_and_verify_guards(ext_name, "dBeta_T17"), ref_p.dbeta), 0.02);
+            check_stats(ext_name, "dH0_T17", compare_f32_bytes(d_dh0p.readback_and_verify_guards(ext_name, "dH0_T17"), ref_p.dh0), 0.008);
+        }
+        std::printf("[PASS] %-44s O_rms=%.3e ht_rms=%.3e NaN=0 (T=32 & T=17)\n",
+                    ext_name, st_o.norm_rms, st_ht.norm_rms);
+    }
+}
+
 #endif  // !defined(HCU_LA_HOST_STUB)
 
 }  // namespace
@@ -2610,6 +3135,7 @@ int main(int argc, char** argv) {
         if (mode == "all" || mode == "decode") run_decode_suite(smoke, filter);
         if (mode == "all" || mode == "verify") run_verify_suite(smoke, filter);
         if (mode == "all" || mode == "extend") run_extend_suite(smoke, filter);
+        if (!smoke && (mode == "all" || mode == "fwd")) run_hardening_suite(filter);
     }
     if (bench) {
         const HwRoofline hw = calibrate_hardware(peak_tflops, peak_bw_gbs);
