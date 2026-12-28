@@ -186,84 +186,25 @@ struct alignas(16) ChunkHoLds128Mls938 {
 };
 static_assert(sizeof(ChunkHoLds128Mls938) <= 21504u, "MLS938 Stage 2 LDS must stay <= 21,504 B (3 CTAs/CU = 24w/CU)");
 
-__device__ __forceinline__ void load_state_to_htreg_8w_938(
-    vec4_fp32 (&ht_reg)[8],
-    const void* base_ptr,
-    std::int64_t elem_off,
-    bool is_bf16,
-    int state_v_first,
-    int v_base,
-    int wave,
-    int r,
-    int g) {
-    if (base_ptr == nullptr || elem_off < 0LL) {
-#pragma unroll
-        for (int kt = 0; kt < 8; ++kt) {
-            ht_reg[kt] = vec4_fp32{0.0F, 0.0F, 0.0F, 0.0F};
-        }
-        return;
-    }
-    const auto* f32_p = detail::as_global_const<float>(base_ptr) + elem_off;
-    const auto* bf16_p = detail::as_global_const<std::uint16_t>(base_ptr) + elem_off;
-    const int v = v_base + wave * 16 + r;
-#pragma unroll
-    for (int kt = 0; kt < 8; ++kt) {
-        vec4_fp32 vals{};
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int k = kt * 16 + g * 4 + j;
-            const int idx = state_v_first ? (v * 128 + k) : (k * 128 + v);
-            vals[j] = is_bf16 ? prim::bf16_to_f32(bf16_p[idx]) : f32_p[idx];
-        }
-        ht_reg[kt] = vals;
-        if ((kt & 1) == 1) prim::sched_barrier();
-    }
-}
-
-__device__ __forceinline__ void store_htreg_to_state_8w_938(
-    const vec4_fp32 (&ht_reg)[8],
-    void* base_ptr,
-    std::int64_t elem_off,
-    bool is_bf16,
-    int state_v_first,
-    int v_base,
-    int wave,
-    int r,
-    int g) {
-    if (base_ptr == nullptr || elem_off < 0LL) return;
-    auto* f32_p = detail::as_global_mut<float>(base_ptr) + elem_off;
-    auto* bf16_p = detail::as_global_mut<std::uint16_t>(base_ptr) + elem_off;
-    const int v = v_base + wave * 16 + r;
-#pragma unroll
-    for (int kt = 0; kt < 8; ++kt) {
-        const vec4_fp32 vals = ht_reg[kt];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int k = kt * 16 + g * 4 + j;
-            const int idx = state_v_first ? (v * 128 + k) : (k * 128 + v);
-            if (is_bf16) {
-                bf16_p[idx] = detail::bf16_rne_branchless(vals[j]);
-            } else {
-                f32_p[idx] = vals[j];
-            }
-        }
-    }
-}
 #elif defined(__gfx936__)
 // ============================================================================
 // gfx936 3-CTA/CU (24w/CU BV=128, 12w/CU BV=64) H^T-Resident Stage-2 Engine
-// Uses <= 20,000 B LDS (ceil_512 = 20,480 B <= 21,504 B), 0 MLS/lit_lts,
-// swiz32 K^T/Q^T (0%-BC ds_read_m32x16 + direct ds_read_b64 K), direct-to-VGPR V,
-// software-pipelined K/Q/ctrl/V/A/S_qk, and 0%-BC 256B/128B-coalesced O stores.
+// Uses 20,128 B LDS (20,480 B rounded), no MLS/lit_lts.
+// BV=64 reuses K/Q scratch for K^T and the V/O staging buffers after H^T K^T
+// and H^T Q^T. BV=128 uses the full-width K, Q, V and O layouts below.
 // ============================================================================
-struct alignas(16) ChunkHoLds128Gfx936 {
+struct alignas(16) ChunkHoLdsGfx936 {
     union {
+        vec4_uint k_rows[32][16];                   //  8,192 B (BV=64, before transpose)
         std::uint16_t k_t[8][512];                  //  8,192 B (BV=64 swiz32)
         std::uint16_t k_lds[2][kSwiz128TileElems];  //  8,192 B (BV=128 untransposed 0%-BC swiz128)
     };
     union {
-        std::uint16_t q_t[8][512];                  //  8,192 B (BV=64 swiz32)
-        std::uint16_t v_t[8][512];                  //  8,192 B (BV=64 swiz32)
+        vec4_uint q_rows[32][16];                   //  8,192 B (BV=64)
+        struct {
+            vec4_uint v_rows[32][8];                //  4,096 B (BV=64, input)
+            std::uint16_t o_tiles[4][512];          //  4,096 B (BV=64, one tile per wave)
+        } vo;
         std::uint16_t q_lds[2][kSwiz128TileElems];  //  8,192 B (BV=128 untransposed 0%-BC swiz128_o938)
         std::uint16_t v_lds[2][kSwiz128TileElems];  //  8,192 B (BV=128 untransposed 0%-BC swiz128)
         std::uint16_t o_lds[32][128];               //  8,192 B (0%-BC 256B-coalesced O staging)
@@ -277,7 +218,7 @@ struct alignas(16) ChunkHoLds128Gfx936 {
     float beta[32];                //    128 B
     int epilogue_meta[8];          //     32 B
 };
-static_assert(sizeof(ChunkHoLds128Gfx936) <= 21504u, "gfx936 H^T Stage 2 LDS must stay <= 21,504 B (3 CTAs/CU)");
+static_assert(sizeof(ChunkHoLdsGfx936) <= 21504u, "gfx936 H^T Stage 2 LDS must stay <= 21,504 B (3 CTAs/CU)");
 
 __device__ __forceinline__ unsigned swiz32_blk8(int kt, int row, int blk8) {
     return static_cast<unsigned>(row) * 4u +
@@ -287,11 +228,6 @@ __device__ __forceinline__ unsigned swiz32_blk4(int kt, int row, int col4) {
     const unsigned blk8 = static_cast<unsigned>(col4) >> 1;
     const unsigned half = static_cast<unsigned>(col4) & 1u;
     return (swiz32_blk8(kt, row, static_cast<int>(blk8)) << 1) + half;
-}
-__device__ __forceinline__ Bf16x8 read_m32x16_swiz32(const std::uint16_t* tile16x32, int kt, int lane) {
-    const int r_rd = lane >> 2;
-    const int blk8 = lane & 3;
-    return prim::ds_read_m32x16_bf16(tile16x32 + swiz32_blk8(kt, r_rd, blk8) * 8u);
 }
 __device__ __forceinline__ vec4_bf16 read_b64_swiz32(const std::uint16_t* tile16x32, int kt, int row, int col4) {
     vec4_bf16 out{};
@@ -325,35 +261,43 @@ __device__ __forceinline__ void write_kqt_4rows_to_swiz32(
     __builtin_memcpy(&dst_t[kt][swiz32_blk4(kt, k_even + 1, col4) * 4u], &row_odd, 8u);
 }
 
-__device__ __forceinline__ void write_vt64_4rows_to_swiz32(
-    std::uint16_t (&dst_t)[8][512],
-    vec4_uint v,
-    int col4,
-    int r,
-    int g) {
-    std::uint32_t q0, q1, q2, q3;
-    detail::jump_to_contig_u32x4(v[0], v[1], v[2], v[3], r, g, q0, q1, q2, q3);
-    if (r < 8) {
-        const vec4_bf16 row_even{
-            static_cast<unsigned short>(q0 & 0xFFFFu),
-            static_cast<unsigned short>(q1 & 0xFFFFu),
-            static_cast<unsigned short>(q2 & 0xFFFFu),
-            static_cast<unsigned short>(q3 & 0xFFFFu)};
-        const vec4_bf16 row_odd{
-            static_cast<unsigned short>(q0 >> 16),
-            static_cast<unsigned short>(q1 >> 16),
-            static_cast<unsigned short>(q2 >> 16),
-            static_cast<unsigned short>(q3 >> 16)};
-        const int kt = r >> 1;  // 0..3
-        const int k_even = ((r & 1) << 3) + (g << 1);
-        __builtin_memcpy(&dst_t[kt][swiz32_blk4(kt, k_even, col4) * 4u], &row_even, 8u);
-        __builtin_memcpy(&dst_t[kt][swiz32_blk4(kt, k_even + 1, col4) * 4u], &row_odd, 8u);
-    }
+// Stage a 128-bit global load for two 64-bit MMAC reads. Exchange the
+// halves for rows 8..15 to give each of 16 rows a distinct LDS bank pair.
+__device__ __forceinline__ void stage_qk_row_936(
+    vec4_uint (&rows)[32][16], int row, int col8, vec4_uint x) {
+    rows[row][col8 ^ (row & 7)] = (row & 8) ? vec4_uint{x[2], x[3], x[0], x[1]} : x;
 }
 
-// State load/store for gfx936 H^T-resident jump FP32 layout:
-// ht_reg[kt][j] = H^T[v = v_base + wave*16 + r, k = kt*16 + g + 4*j].
-__device__ __forceinline__ void load_state_to_htreg_936(
+__device__ __forceinline__ vec4_bf16 read_qk_row_936(
+    const vec4_uint (&rows)[32][16], int row, int col4) {
+    const int blk = (col4 >> 1) ^ (row & 7);
+    const int half = (col4 & 1) ^ ((row >> 3) & 1);
+    vec4_bf16 value;
+    __builtin_memcpy(&value, reinterpret_cast<const char*>(&rows[row][blk]) + half * 8, 8u);
+    return value;
+}
+
+// The MMAC writes g+4*j. Swapping the two low base-4 digits of the
+// column index makes its logical columns 4*g+j, the next MMAC input.
+// The permutation is its own inverse and preserves the 16-column tile.
+__device__ __forceinline__ int permute_mmac_col_936(int col) {
+    return (col & ~15) | ((col & 3) << 2) | ((col >> 2) & 3);
+}
+
+#endif
+
+#if defined(__gfx936__) || defined(__gfx938__)
+// Only the register layout changes. Global states keep their original
+// V-first or K-first layout, including FP32 segment seeds from Auto-CP.
+enum class HtLayout { Contiguous, Interleaved };
+
+template <HtLayout Layout>
+__device__ __forceinline__ int state_column(int kt, int g, int j) {
+    return kt * 16 + (Layout == HtLayout::Contiguous ? 4 * g + j : g + 4 * j);
+}
+
+template <HtLayout Layout>
+__device__ __forceinline__ void load_state_to_htreg(
     vec4_fp32 (&ht_reg)[8],
     const void* base_ptr,
     std::int64_t elem_off,
@@ -378,7 +322,7 @@ __device__ __forceinline__ void load_state_to_htreg_936(
         vec4_fp32 vals{};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int k = kt * 16 + g + j * 4;
+            const int k = state_column<Layout>(kt, g, j);
             const int idx = state_v_first ? (v * 128 + k) : (k * 128 + v);
             vals[j] = is_bf16 ? prim::bf16_to_f32(bf16_p[idx]) : f32_p[idx];
         }
@@ -387,7 +331,8 @@ __device__ __forceinline__ void load_state_to_htreg_936(
     }
 }
 
-__device__ __forceinline__ void store_htreg_to_state_936(
+template <HtLayout Layout>
+__device__ __forceinline__ void store_htreg_to_state(
     const vec4_fp32 (&ht_reg)[8],
     void* base_ptr,
     std::int64_t elem_off,
@@ -406,7 +351,7 @@ __device__ __forceinline__ void store_htreg_to_state_936(
         const vec4_fp32 vals = ht_reg[kt];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int k = kt * 16 + g + j * 4;
+            const int k = state_column<Layout>(kt, g, j);
             const int idx = state_v_first ? (v * 128 + k) : (k * 128 + v);
             if (is_bf16) {
                 bf16_p[idx] = detail::bf16_rne_branchless(vals[j]);
@@ -1497,13 +1442,13 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
                 const std::int64_t seg_h0_off =
                     (static_cast<std::int64_t>(owner) * static_cast<std::int64_t>(nvh) +
                      static_cast<std::int64_t>(hv)) * 16384LL;
-                load_state_to_htreg_8w_938(ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, v_base, wave, r, g);
+                load_state_to_htreg<HtLayout::Contiguous>(ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, v_base, wave, r, g);
             } else {
                 const bool is_bf16 = (args.paged.state_flags & kFwdStateFlagInitBf16) != 0;
                 const std::int64_t init_off = detail::resolve_state_elem_offset(
                     args.initial_state_ptr, prim::readfirstlane(lds.epilogue_meta[0]),
                     hv, nvh, args.paged, kFwdStateFlagPagedInit);
-                load_state_to_htreg_8w_938(ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, v_base, wave, r, g);
+                load_state_to_htreg<HtLayout::Contiguous>(ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, v_base, wave, r, g);
             }
         }
 
@@ -1861,24 +1806,20 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
             const bool ht_bf16 = (args.paged.state_flags & kFwdStateFlagHtBf16) != 0;
             const std::int64_t ht_off = detail::resolve_state_elem_offset(
                 args.ht_ptr, epi_raw_seq, hv, nvh, args.paged, kFwdStateFlagPagedHt);
-            store_htreg_to_state_8w_938(ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, v_base, wave, r, g);
+            store_htreg_to_state<HtLayout::Contiguous>(ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, v_base, wave, r, g);
         }
         return;
     } else
 #elif defined(__gfx936__)
     if constexpr (kHt4w) {
-        // gfx936 4-wave Software-Pipelined 3-CTA/CU (12w/CU) H^T-resident BV=64 engine
-        // (20,000 B LDS, swiz32 K^T/Q^T, direct-to-VGPR V, 128B-coalesced O).
-        __shared__ ChunkHoLds128Gfx936 lds;
+        // Each of four waves keeps 16 value rows of H^T in registers.
+        // BV=64 feeds contiguous fragments back into the next MMAC by
+        // permuting K/Q, F/Z and K^T rows instead of shuffling H^T.
+        __shared__ ChunkHoLdsGfx936 lds;
         if (tid == 0) {
             lds.epilogue_meta[0] = raw_seq;
             lds.epilogue_meta[1] = write_ht ? 1 : 0;
             lds.epilogue_meta[2] = prim::readfirstlane(args.state_v_first);
-            lds.epilogue_meta[3] = prim::readfirstlane(args.k_stride_elems);
-            lds.epilogue_meta[4] = prim::readfirstlane(args.q_stride_elems);
-            lds.epilogue_meta[5] = prim::readfirstlane(args.v_stride_elems);
-            lds.epilogue_meta[6] = hq;
-            lds.epilogue_meta[7] = nqh;
         }
         prim::wait_lgkmcnt<0, true>();
 
@@ -1889,58 +1830,53 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
                 const std::int64_t seg_h0_off =
                     (static_cast<std::int64_t>(owner) * static_cast<std::int64_t>(nvh) +
                      static_cast<std::int64_t>(hv)) * 16384LL;
-                load_state_to_htreg_936(ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, v_base, wave, r, g);
+                load_state_to_htreg<HtLayout::Contiguous>(
+                    ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, v_base, wave, r, g);
             } else {
                 const bool is_bf16 = (args.paged.state_flags & kFwdStateFlagInitBf16) != 0;
                 const std::int64_t init_off = detail::resolve_state_elem_offset(
                     args.initial_state_ptr, prim::readfirstlane(lds.epilogue_meta[0]),
                     hv, nvh, args.paged, kFwdStateFlagPagedInit);
-                load_state_to_htreg_936(ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, v_base, wave, r, g);
+                load_state_to_htreg<HtLayout::Contiguous>(
+                    ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, v_base, wave, r, g);
             }
         }
 
         const int num_chunks = prim::readfirstlane(static_cast<int>(chunk_end - chunk_beg));
-        const unsigned fz_off = fz_blk4(r, g) * 4u;
+        const int pr = permute_mmac_col_936(r);
+        const unsigned fz_off = fz_blk4(pr, g) * 4u;
+        const unsigned fz_store = fz_blk4(r, g) * 4u;
 
-        vec4_uint k_pref0{0u, 0u, 0u, 0u}, k_pref1{0u, 0u, 0u, 0u};
-        vec4_uint q_pref0{0u, 0u, 0u, 0u}, q_pref1{0u, 0u, 0u, 0u};
-        float g_raw_pref = 0.0F;
-        float b_raw_pref = 0.0F;
-        if (num_chunks > 0) {
-            const int l0 = no_licm_i32(lane);
-            const int blk8_0 = l0 & 15;
-            const int r_in_4 = l0 >> 4;
-            const std::int64_t rem0 = tok_end - tok_beg;
-            const int valid0 = (rem0 < 32LL) ? static_cast<int>(rem0) : 32;
-            const int hq_p = prim::readfirstlane(lds.epilogue_meta[6]);
-            const int k_stride = prim::readfirstlane(lds.epilogue_meta[3]);
-            const int q_stride = prim::readfirstlane(lds.epilogue_meta[4]);
-            const int row0 = wave * 8 + r_in_4;
-            const int row1 = wave * 8 + 4 + r_in_4;
-            if (row0 < valid0) {
-                k_pref0 = *detail::as_global_const<vec4_uint>(
-                    args.k_ptr + (tok_beg + row0) * static_cast<std::int64_t>(k_stride) +
-                    static_cast<std::int64_t>(hq_p) * 128LL + blk8_0 * 8);
-                q_pref0 = *detail::as_global_const<vec4_uint>(
-                    args.q_ptr + (tok_beg + row0) * static_cast<std::int64_t>(q_stride) +
-                    static_cast<std::int64_t>(hq_p) * 128LL + blk8_0 * 8);
+        // A lane loads eight consecutive columns of two token rows.
+        // The same zero fill applies to a short first or final chunk.
+        const int row0 = wave * 8 + g;
+        const int row1 = row0 + 4;
+        vec4_uint k_pref0, k_pref1, q_pref0, q_pref1;
+        float g_raw_pref, b_raw_pref;
+        auto prefetch = [&](std::int64_t first) {
+            const std::int64_t remaining = tok_end - first;
+            // Bound lane predicates to the 32-row tile. Token offsets stay 64-bit.
+            const int valid = remaining < 32 ? static_cast<int>(remaining) : 32;
+            const std::int64_t col = static_cast<std::int64_t>(hq) * 128 + r * 8;
+            auto load_qk = [&](int row, vec4_uint& k, vec4_uint& q) {
+                k = q = vec4_uint{};
+                if (row < valid) {
+                    const std::int64_t tok = first + row;
+                    k = *detail::as_global_const<vec4_uint>(args.k_ptr + tok * args.k_stride_elems + col);
+                    q = *detail::as_global_const<vec4_uint>(args.q_ptr + tok * args.q_stride_elems + col);
+                }
+            };
+            load_qk(row0, k_pref0, q_pref0);
+            load_qk(row1, k_pref1, q_pref1);
+            g_raw_pref = 0.0F;
+            b_raw_pref = 0.0F;
+            if (wave == 0 && lane < valid) {
+                const std::int64_t off = (first + lane) * nvh + hv;
+                g_raw_pref = detail::as_global_const<float>(args.g_ptr)[off];
+                b_raw_pref = detail::as_global_const<float>(args.beta_ptr)[off];
             }
-            if (row1 < valid0) {
-                k_pref1 = *detail::as_global_const<vec4_uint>(
-                    args.k_ptr + (tok_beg + row1) * static_cast<std::int64_t>(k_stride) +
-                    static_cast<std::int64_t>(hq_p) * 128LL + blk8_0 * 8);
-                q_pref1 = *detail::as_global_const<vec4_uint>(
-                    args.q_ptr + (tok_beg + row1) * static_cast<std::int64_t>(q_stride) +
-                    static_cast<std::int64_t>(hq_p) * 128LL + blk8_0 * 8);
-            }
-            if (wave == 0 && l0 < valid0) {
-                const std::int64_t off = static_cast<std::int64_t>(l0) * static_cast<std::int64_t>(nvh);
-                g_raw_pref = detail::as_global_const<float>(
-                    args.g_ptr + tok_beg * static_cast<std::int64_t>(nvh) + hv)[off];
-                b_raw_pref = detail::as_global_const<float>(
-                    args.beta_ptr + tok_beg * static_cast<std::int64_t>(nvh) + hv)[off];
-            }
-        }
+        };
+        if (num_chunks > 0) prefetch(tok_beg);
 
 #pragma unroll 1
         for (int lc = 0; lc < num_chunks; ++lc) {
@@ -1950,12 +1886,6 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
             const int valid_rows = (rem < 32LL) ? static_cast<int>(rem) : 32;
 
             {
-                const int l1 = no_licm_i32(lane);
-                const int r1 = l1 & 15;
-                const int g1 = l1 >> 4;
-                const int row0 = wave * 8 + g1;
-                const int row1 = wave * 8 + 4 + g1;
-                prim::wait_vmcnt<0>();
                 if constexpr (FuseL2Norm) {
                     if (row0 < valid_rows) {
                         k_pref0 = detail::l2norm_bf16x8_row16(k_pref0, args.l2norm_eps);
@@ -1966,61 +1896,44 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
                         q_pref1 = detail::l2norm_bf16x8_row16(q_pref1, args.l2norm_eps);
                     }
                 }
-                write_kqt_4rows_to_swiz32(lds.k_t, k_pref0, wave * 2, r1, g1);
-                write_kqt_4rows_to_swiz32(lds.k_t, k_pref1, wave * 2 + 1, r1, g1);
-                write_kqt_4rows_to_swiz32(lds.qvo.q_t, q_pref0, wave * 2, r1, g1);
-                write_kqt_4rows_to_swiz32(lds.qvo.q_t, q_pref1, wave * 2 + 1, r1, g1);
+                stage_qk_row_936(lds.k_rows, row0, r, k_pref0);
+                stage_qk_row_936(lds.k_rows, row1, r, k_pref1);
+                stage_qk_row_936(lds.qvo.q_rows, row0, r, q_pref0);
+                stage_qk_row_936(lds.qvo.q_rows, row1, r, q_pref1);
                 if (wave == 0) {
-                    const float g_l2_lane = (l1 < valid_rows) ? (g_raw_pref * detail::kLog2E) : 0.0F;
+                    const float g_l2_lane = (lane < valid_rows) ? (g_raw_pref * detail::kLog2E) : 0.0F;
                     const float last_l2 = __int_as_float(
                         __builtin_amdgcn_readlane(__float_as_int(g_l2_lane), valid_rows - 1));
-                    if (l1 < 32) {
-                        lds.g_l2[l1] = g_l2_lane;
-                        lds.gamma[l1] = (l1 < valid_rows) ? detail::hw_exp2_f32(g_l2_lane) : 0.0F;
-                        lds.delta[l1] = (l1 < valid_rows) ? detail::hw_exp2_f32(last_l2 - g_l2_lane) : 0.0F;
-                        lds.beta[l1] = (l1 < valid_rows) ? b_raw_pref : 0.0F;
+                    if (lane < 32) {
+                        lds.g_l2[lane] = g_l2_lane;
+                        lds.gamma[lane] = (lane < valid_rows) ? detail::hw_exp2_f32(g_l2_lane) : 0.0F;
+                        lds.delta[lane] = (lane < valid_rows) ? detail::hw_exp2_f32(last_l2 - g_l2_lane) : 0.0F;
+                        lds.beta[lane] = (lane < valid_rows) ? b_raw_pref : 0.0F;
                     }
                 }
             }
             prim::wait_lgkmcnt<0, true>();
 
-            vec4_uint v_pref0{0u, 0u, 0u, 0u};
-            vec4_uint v_pref1{0u, 0u, 0u, 0u};
-            {
-                const int lv = no_licm_i32(lane);
-                const int rv = lv & 15;
-                const int gv = lv >> 4;
-                const int row0_v = wave * 8 + gv;
-                const int row1_v = wave * 8 + 4 + gv;
-                if (rv < 8) {
-                    const int v_stride = prim::readfirstlane(lds.epilogue_meta[5]);
-                    if (row0_v < valid_rows) {
-                        v_pref0 = *detail::as_global_const<vec4_uint>(
-                            args.v_ptr + (tok0 + row0_v) * static_cast<std::int64_t>(v_stride) +
-                            static_cast<std::int64_t>(hv) * 128LL + v_base + rv * 8);
-                    }
-                    if (row1_v < valid_rows) {
-                        v_pref1 = *detail::as_global_const<vec4_uint>(
-                            args.v_ptr + (tok0 + row1_v) * static_cast<std::int64_t>(v_stride) +
-                            static_cast<std::int64_t>(hv) * 128LL + v_base + rv * 8);
-                    }
-                }
+            const int v_row = wave * 8 + (lane >> 3);
+            const int v_col = lane & 7;
+            vec4_uint v_pref{};
+            if (v_row < valid_rows) {
+                v_pref = *detail::as_global_const<vec4_uint>(
+                    args.v_ptr + (tok0 + v_row) * args.v_stride_elems +
+                    static_cast<std::int64_t>(hv) * 128LL + v_base + v_col * 8);
             }
-
             vec4_bf16 ab_pref{0u, 0u, 0u, 0u};
             vec4_bf16 sb_pref{0u, 0u, 0u, 0u};
             if (wave < 3) {
                 const int row_f = ((wave == 0) ? 0 : 16) + r;
                 const int col_base = (wave == 2) ? 16 : 0;
                 if (row_f < valid_rows) {
-                    const int hq_fz = prim::readfirstlane(lds.epilogue_meta[6]);
-                    const int nqh_loc = prim::readfirstlane(lds.epilogue_meta[7]);
                     const std::uint16_t* a_row =
                         args.a_ptr +
                         ((tok0 + row_f) * static_cast<std::int64_t>(nvh) + static_cast<std::int64_t>(hv)) * 32LL;
                     const std::uint16_t* s_row =
                         args.s_qk_ptr +
-                        (chunk_id * static_cast<std::int64_t>(nqh_loc) + static_cast<std::int64_t>(hq_fz)) * 1024LL +
+                        (chunk_id * static_cast<std::int64_t>(nqh) + static_cast<std::int64_t>(hq)) * 1024LL +
                         row_f * 32;
                     ab_pref = *detail::as_global_const<vec4_bf16>(a_row + col_base + g * 4);
                     sb_pref = *detail::as_global_const<vec4_bf16>(s_row + col_base + g * 4);
@@ -2031,48 +1944,26 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
             vec4_fp32 ut_hi{0.0F, 0.0F, 0.0F, 0.0F};
             vec4_fp32 oht_lo{0.0F, 0.0F, 0.0F, 0.0F};
             vec4_fp32 oht_hi{0.0F, 0.0F, 0.0F, 0.0F};
-            {
-                const int l2 = no_licm_i32(lane);
-                Bf16x8 kt0 = read_m32x16_swiz32(lds.k_t[0], 0, l2);
-                Bf16x8 kt1 = read_m32x16_swiz32(lds.k_t[1], 1, l2);
 #pragma unroll
-                for (int wt = 0; wt < 4; ++wt) {
-                    vec4_bf16 h0_b, h1_b;
-                    detail::jump_2x_f32x4_to_contig_bf16x4(
-                        ht_reg[wt * 2], ht_reg[wt * 2 + 1], r, g, h0_b, h1_b);
-                    const int k0_i = wt * 2;
-                    const int k1_i = k0_i + 1;
-                    const Bf16x8 qt0 = read_m32x16_swiz32(lds.qvo.q_t[k0_i], k0_i, l2);
-                    const Bf16x8 qt1 = read_m32x16_swiz32(lds.qvo.q_t[k1_i], k1_i, l2);
-                    prim::wait_lgkmcnt<2>();
-                    ut_lo = prim::mmac_f32_16x16x16_bf16(h0_b, kt0.b16x4[0], ut_lo);
-                    ut_lo = prim::mmac_f32_16x16x16_bf16(h1_b, kt1.b16x4[0], ut_lo);
-                    ut_hi = prim::mmac_f32_16x16x16_bf16(h0_b, kt0.b16x4[1], ut_hi);
-                    ut_hi = prim::mmac_f32_16x16x16_bf16(h1_b, kt1.b16x4[1], ut_hi);
-                    if (wt + 1 < 4) {
-                        const int kn0 = (wt + 1) * 2;
-                        const int kn1 = kn0 + 1;
-                        kt0 = read_m32x16_swiz32(lds.k_t[kn0], kn0, l2);
-                        kt1 = read_m32x16_swiz32(lds.k_t[kn1], kn1, l2);
-                        prim::wait_lgkmcnt<2>();
-                    } else {
-                        prim::wait_lgkmcnt<0>();
-                    }
-                    oht_lo = prim::mmac_f32_16x16x16_bf16(h0_b, qt0.b16x4[0], oht_lo);
-                    oht_lo = prim::mmac_f32_16x16x16_bf16(h1_b, qt1.b16x4[0], oht_lo);
-                    oht_hi = prim::mmac_f32_16x16x16_bf16(h0_b, qt0.b16x4[1], oht_hi);
-                    oht_hi = prim::mmac_f32_16x16x16_bf16(h1_b, qt1.b16x4[1], oht_hi);
-                }
+            for (int kt = 0; kt < 8; ++kt) {
+                const int col4 = kt * 4 + g;
+                const vec4_bf16 h = detail::pack_f32x4_bf16_rne(ht_reg[kt]);
+                const vec4_bf16 kl = read_qk_row_936(lds.k_rows, pr, col4);
+                const vec4_bf16 kh = read_qk_row_936(lds.k_rows, 16 + pr, col4);
+                const vec4_bf16 ql = read_qk_row_936(lds.qvo.q_rows, pr, col4);
+                const vec4_bf16 qh = read_qk_row_936(lds.qvo.q_rows, 16 + pr, col4);
+                ut_lo = prim::mmac_f32_16x16x16_bf16(h, kl, ut_lo);
+                ut_hi = prim::mmac_f32_16x16x16_bf16(h, kh, ut_hi);
+                oht_lo = prim::mmac_f32_16x16x16_bf16(h, ql, oht_lo);
+                oht_hi = prim::mmac_f32_16x16x16_bf16(h, qh, oht_hi);
             }
-            prim::wait_vmcnt<0>();
-            prim::s_barrier();
-            {
-                const int lv = no_licm_i32(lane);
-                const int rv = lv & 15;
-                const int gv = lv >> 4;
-                write_vt64_4rows_to_swiz32(lds.qvo.v_t, v_pref0, wave * 2, rv, gv);
-                write_vt64_4rows_to_swiz32(lds.qvo.v_t, v_pref1, wave * 2 + 1, rv, gv);
-            }
+
+            // Finish all Q/K reads before reusing their memory. K^T will
+            // feed the recurrent update after both token halves are ready.
+            prim::wait_lgkmcnt<0, true>();
+            write_kqt_4rows_to_swiz32(lds.k_t, k_pref0, wave * 2, r, g);
+            write_kqt_4rows_to_swiz32(lds.k_t, k_pref1, wave * 2 + 1, r, g);
+            lds.qvo.vo.v_rows[v_row][v_col ^ (v_row & 7)] = v_pref;
             if (wave < 3) {
                 const int row_f = ((wave == 0) ? 0 : 16) + r;
                 const int col_base = (wave == 2) ? 16 : 0;
@@ -2099,13 +1990,23 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
                     fb = detail::pack_f32x4_bf16_rne(ff);
                     zb = detail::pack_f32x4_bf16_rne(zf);
                 }
-                __builtin_memcpy(&lds.f_lds[wave][fz_off], &fb, 8u);
-                __builtin_memcpy(&lds.z_lds[wave][fz_off], &zb, 8u);
+                __builtin_memcpy(&lds.f_lds[wave][fz_store], &fb, 8u);
+                __builtin_memcpy(&lds.z_lds[wave][fz_store], &zb, 8u);
             }
             prim::wait_lgkmcnt<0, true>();
 
-            const vec4_bf16 v_lo_b = read_b64_swiz32(lds.qvo.v_t[wave], wave, r, g);
-            const vec4_bf16 v_hi_b = read_b64_swiz32(lds.qvo.v_t[wave], wave, r, 4 + g);
+            // A matrix read transposes 16 tokens by 32 values. The two
+            // adjacent waves use opposite halves of the returned fragment.
+            const int rr = lane >> 2;
+            const int cc = ((wave >> 1) * 4 + (lane & 3)) ^ (rr & 7);
+            const Bf16x8 vl = prim::ds_read_m32x16_bf16(&lds.qvo.vo.v_rows[rr][cc]);
+            const Bf16x8 vh = prim::ds_read_m32x16_bf16(&lds.qvo.vo.v_rows[16 + rr][cc]);
+            const vec4_bf16 v_lo_b = (wave & 1) ? vl.b16x4[1] : vl.b16x4[0];
+            const vec4_bf16 v_hi_b = (wave & 1) ? vh.b16x4[1] : vh.b16x4[0];
+
+            // Overlap the next chunk's global reads with W, Y, O and H.
+            if (lc + 1 < num_chunks) prefetch(tok0 + 32LL);
+
             vec4_fp32 gam_lo{}, gam_hi{};
             __builtin_memcpy(&gam_lo, &lds.gamma[g * 4], 16u);
             __builtin_memcpy(&gam_hi, &lds.gamma[16 + g * 4], 16u);
@@ -2113,75 +2014,54 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
             __builtin_memcpy(&f00, &lds.f_lds[0][fz_off], 8u);
             __builtin_memcpy(&f10, &lds.f_lds[1][fz_off], 8u);
             __builtin_memcpy(&f11, &lds.f_lds[2][fz_off], 8u);
-            const vec4_fp32 u_lo_c = detail::jump_to_contig_f32x4(ut_lo, r, g);
-            const vec4_fp32 u_hi_c = detail::jump_to_contig_f32x4(ut_hi, r, g);
-            prim::wait_lgkmcnt<0>();
-
             const vec4_fp32 v0_f = detail::unpack_bf16x4_f32(v_lo_b);
             const vec4_fp32 v1_f = detail::unpack_bf16x4_f32(v_hi_b);
-            const vec4_bf16 w_lo_b = detail::pack_f32x4_bf16_rne(vec4_fp32{
-                v0_f[0] - gam_lo[0] * u_lo_c[0], v0_f[1] - gam_lo[1] * u_lo_c[1],
-                v0_f[2] - gam_lo[2] * u_lo_c[2], v0_f[3] - gam_lo[3] * u_lo_c[3]});
-            const vec4_bf16 w_hi_b = detail::pack_f32x4_bf16_rne(vec4_fp32{
-                v1_f[0] - gam_hi[0] * u_hi_c[0], v1_f[1] - gam_hi[1] * u_hi_c[1],
-                v1_f[2] - gam_hi[2] * u_hi_c[2], v1_f[3] - gam_hi[3] * u_hi_c[3]});
+            const vec4_bf16 w_lo_b = detail::pack_f32x4_bf16_rne(v0_f - gam_lo * ut_lo);
+            const vec4_bf16 w_hi_b = detail::pack_f32x4_bf16_rne(v1_f - gam_hi * ut_hi);
 
             vec4_bf16 z00{}, z10{}, z11{};
             __builtin_memcpy(&z00, &lds.z_lds[0][fz_off], 8u);
             __builtin_memcpy(&z10, &lds.z_lds[1][fz_off], 8u);
             __builtin_memcpy(&z11, &lds.z_lds[2][fz_off], 8u);
-            const vec4_fp32 del_lo_j{
-                lds.delta[g], lds.delta[g + 4], lds.delta[g + 8], lds.delta[g + 12]};
-            const vec4_fp32 del_hi_j{
-                lds.delta[16 + g], lds.delta[20 + g], lds.delta[24 + g], lds.delta[28 + g]};
-            const float sc = args.scale;
-            const vec4_fp32 sg_lo_j{
-                sc * lds.gamma[g], sc * lds.gamma[g + 4], sc * lds.gamma[g + 8], sc * lds.gamma[g + 12]};
-            const vec4_fp32 sg_hi_j{
-                sc * lds.gamma[16 + g], sc * lds.gamma[20 + g], sc * lds.gamma[24 + g], sc * lds.gamma[28 + g]};
-
+            vec4_fp32 del_lo{}, del_hi{};
+            __builtin_memcpy(&del_lo, &lds.delta[g * 4], 16u);
+            __builtin_memcpy(&del_hi, &lds.delta[16 + g * 4], 16u);
             const vec4_fp32 yt_lo = prim::mmac_f32_16x16x16_bf16(
                 w_lo_b, f00, vec4_fp32{0.0F, 0.0F, 0.0F, 0.0F});
             vec4_fp32 yt_hi = prim::mmac_f32_16x16x16_bf16(
                 w_lo_b, f10, vec4_fp32{0.0F, 0.0F, 0.0F, 0.0F});
             yt_hi = prim::mmac_f32_16x16x16_bf16(w_hi_b, f11, yt_hi);
 
-            vec4_bf16 yt_lo_b, yt_hi_b, vn_lo_b, vn_hi_b;
-            detail::jump_2x_f32x4_to_contig_bf16x4(yt_lo, yt_hi, r, g, yt_lo_b, yt_hi_b);
-            prim::wait_lgkmcnt<0>();
-            detail::jump_2x_f32x4_to_contig_bf16x4(
-                vec4_fp32{yt_lo[0] * del_lo_j[0], yt_lo[1] * del_lo_j[1], yt_lo[2] * del_lo_j[2], yt_lo[3] * del_lo_j[3]},
-                vec4_fp32{yt_hi[0] * del_hi_j[0], yt_hi[1] * del_hi_j[1], yt_hi[2] * del_hi_j[2], yt_hi[3] * del_hi_j[3]},
-                r, g, vn_lo_b, vn_hi_b);
-
-            oht_lo = vec4_fp32{
-                oht_lo[0] * sg_lo_j[0], oht_lo[1] * sg_lo_j[1],
-                oht_lo[2] * sg_lo_j[2], oht_lo[3] * sg_lo_j[3]};
-            oht_hi = vec4_fp32{
-                oht_hi[0] * sg_hi_j[0], oht_hi[1] * sg_hi_j[1],
-                oht_hi[2] * sg_hi_j[2], oht_hi[3] * sg_hi_j[3]};
+            const vec4_bf16 yt_lo_b = detail::pack_f32x4_bf16_rne(yt_lo);
+            const vec4_bf16 yt_hi_b = detail::pack_f32x4_bf16_rne(yt_hi);
+            const vec4_bf16 vn_lo_b = detail::pack_f32x4_bf16_rne(yt_lo * del_lo);
+            const vec4_bf16 vn_hi_b = detail::pack_f32x4_bf16_rne(yt_hi * del_hi);
+            oht_lo *= gam_lo * args.scale;
+            oht_hi *= gam_hi * args.scale;
             oht_lo = prim::mmac_f32_16x16x16_bf16(yt_lo_b, z00, oht_lo);
             oht_hi = prim::mmac_f32_16x16x16_bf16(yt_lo_b, z10, oht_hi);
             oht_hi = prim::mmac_f32_16x16x16_bf16(yt_hi_b, z11, oht_hi);
 
-            vec4_bf16 ot_lo_b, ot_hi_b;
-            detail::jump_2x_f32x4_to_contig_bf16x4(oht_lo, oht_hi, r, g, ot_lo_b, ot_hi_b);
             {
-                std::uint16_t* o_priv = lds.qvo.v_t[wave];
+                const vec4_bf16 ot_lo_b = detail::pack_f32x4_bf16_rne(oht_lo);
+                const vec4_bf16 ot_hi_b = detail::pack_f32x4_bf16_rne(oht_hi);
+                std::uint16_t* o_priv = lds.qvo.vo.o_tiles[wave];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int t_p0 = (j << 2) | g;
                     o_priv[t_p0 * 16 + r] = ot_lo_b[j];
                     o_priv[(16 + t_p0) * 16 + r] = ot_hi_b[j];
                 }
+
+                // This wave owns the entire tile. No cross-wave barrier is
+                // needed until the next iteration overwrites it with Q.
                 prim::wait_lgkmcnt<0>();
-                const int l4 = no_licm_i32(lane);
-                const int p_row = l4 >> 1;
-                const int half_o = l4 & 1;
+                const int p_row = lane >> 1;
+                const int half_o = lane & 1;
                 vec4_uint ov{};
                 __builtin_memcpy(&ov, &o_priv[p_row * 16 + half_o * 8], 16u);
-                prim::wait_lgkmcnt<0>();
-                const int row_o = (p_row & 16) | ((p_row & 3) << 2) | ((p_row >> 2) & 3);
+
+                const int row_o = permute_mmac_col_936(p_row);
                 if (row_o < valid_rows) {
                     const std::int64_t o_off =
                         ((tok0 + row_o) * static_cast<std::int64_t>(nvh) + static_cast<std::int64_t>(hv)) * 128LL +
@@ -2190,75 +2070,16 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
                 }
             }
 
-            if (lc + 1 < num_chunks) {
-                const int l4 = no_licm_i32(lane);
-                const std::int64_t tok_nxt = tok0 + 32LL;
-                const std::int64_t rem_nxt = tok_end - tok_nxt;
-                const int valid_nxt = (rem_nxt < 32LL) ? static_cast<int>(rem_nxt) : 32;
-                const int blk8_n = l4 & 15;
-                const int r_in_4 = l4 >> 4;
-                const int row0_n = wave * 8 + r_in_4;
-                const int row1_n = wave * 8 + 4 + r_in_4;
-                const int hq_n = prim::readfirstlane(lds.epilogue_meta[6]);
-                const int k_stride = prim::readfirstlane(lds.epilogue_meta[3]);
-                const int q_stride = prim::readfirstlane(lds.epilogue_meta[4]);
-                k_pref0 = vec4_uint{0u, 0u, 0u, 0u};
-                k_pref1 = vec4_uint{0u, 0u, 0u, 0u};
-                q_pref0 = vec4_uint{0u, 0u, 0u, 0u};
-                q_pref1 = vec4_uint{0u, 0u, 0u, 0u};
-                if (row0_n < valid_nxt) {
-                    k_pref0 = *detail::as_global_const<vec4_uint>(
-                        args.k_ptr + (tok_nxt + row0_n) * static_cast<std::int64_t>(k_stride) +
-                        static_cast<std::int64_t>(hq_n) * 128LL + blk8_n * 8);
-                    q_pref0 = *detail::as_global_const<vec4_uint>(
-                        args.q_ptr + (tok_nxt + row0_n) * static_cast<std::int64_t>(q_stride) +
-                        static_cast<std::int64_t>(hq_n) * 128LL + blk8_n * 8);
-                }
-                if (row1_n < valid_nxt) {
-                    k_pref1 = *detail::as_global_const<vec4_uint>(
-                        args.k_ptr + (tok_nxt + row1_n) * static_cast<std::int64_t>(k_stride) +
-                        static_cast<std::int64_t>(hq_n) * 128LL + blk8_n * 8);
-                    q_pref1 = *detail::as_global_const<vec4_uint>(
-                        args.q_ptr + (tok_nxt + row1_n) * static_cast<std::int64_t>(q_stride) +
-                        static_cast<std::int64_t>(hq_n) * 128LL + blk8_n * 8);
-                }
-                if (wave == 0) {
-                    g_raw_pref = 0.0F;
-                    b_raw_pref = 0.0F;
-                    if (l4 < valid_nxt) {
-                        const std::int64_t off = static_cast<std::int64_t>(l4) * static_cast<std::int64_t>(nvh);
-                        g_raw_pref = detail::as_global_const<float>(
-                            args.g_ptr + tok_nxt * static_cast<std::int64_t>(nvh) + hv)[off];
-                        b_raw_pref = detail::as_global_const<float>(
-                            args.beta_ptr + tok_nxt * static_cast<std::int64_t>(nvh) + hv)[off];
-                    }
-                }
-            }
-
             const float gamma_last = lds.gamma[valid_rows - 1];
-            vec4_bf16 k_lo_cur = read_b64_swiz32(lds.k_t[0], 0, r, g);
-            vec4_bf16 k_hi_cur = read_b64_swiz32(lds.k_t[0], 0, r, 4 + g);
 #pragma unroll
             for (int kt = 0; kt < 8; ++kt) {
-                ht_reg[kt] = vec4_fp32{
-                    ht_reg[kt][0] * gamma_last, ht_reg[kt][1] * gamma_last,
-                    ht_reg[kt][2] * gamma_last, ht_reg[kt][3] * gamma_last};
+                const vec4_bf16 kl = read_b64_swiz32(lds.k_t[kt], kt, pr, g);
+                const vec4_bf16 kh = read_b64_swiz32(lds.k_t[kt], kt, pr, g + 4);
+                ht_reg[kt] *= gamma_last;
+                ht_reg[kt] = prim::mmac_f32_16x16x16_bf16(vn_lo_b, kl, ht_reg[kt]);
+                ht_reg[kt] = prim::mmac_f32_16x16x16_bf16(vn_hi_b, kh, ht_reg[kt]);
             }
-#pragma unroll
-            for (int kt = 0; kt < 8; ++kt) {
-                vec4_bf16 k_lo_nxt{}, k_hi_nxt{};
-                if (kt + 1 < 8) {
-                    k_lo_nxt = read_b64_swiz32(lds.k_t[kt + 1], kt + 1, r, g);
-                    k_hi_nxt = read_b64_swiz32(lds.k_t[kt + 1], kt + 1, r, 4 + g);
-                    prim::wait_lgkmcnt<2>();
-                } else {
-                    prim::wait_lgkmcnt<0>();
-                }
-                ht_reg[kt] = prim::mmac_f32_16x16x16_bf16(vn_lo_b, k_lo_cur, ht_reg[kt]);
-                ht_reg[kt] = prim::mmac_f32_16x16x16_bf16(vn_hi_b, k_hi_cur, ht_reg[kt]);
-                k_lo_cur = k_lo_nxt;
-                k_hi_cur = k_hi_nxt;
-            }
+            // All waves must finish reading K^T and V/O before K/Q reuse.
             prim::s_barrier();
         }
 
@@ -2269,7 +2090,8 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
             const bool ht_bf16 = (args.paged.state_flags & kFwdStateFlagHtBf16) != 0;
             const std::int64_t ht_off = detail::resolve_state_elem_offset(
                 args.ht_ptr, epi_raw_seq, hv, nvh, args.paged, kFwdStateFlagPagedHt);
-            store_htreg_to_state_936(ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, v_base, wave, r, g);
+            store_htreg_to_state<HtLayout::Contiguous>(
+                ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, v_base, wave, r, g);
         }
         return;
     } else
@@ -2708,13 +2530,13 @@ void fwd_chunk_fused_ho_bv128_gfx938_kernel(FwdChunkHoArgs in_args) {
                 const std::int64_t seg_h0_off =
                     (static_cast<std::int64_t>(owner) * static_cast<std::int64_t>(nvh) +
                      static_cast<std::int64_t>(hv)) * 16384LL;
-                load_state_to_htreg_8w_938(ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, 0, wave, r, g);
+                load_state_to_htreg<HtLayout::Contiguous>(ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, 0, wave, r, g);
             } else {
                 const bool is_bf16 = (args.paged.state_flags & kFwdStateFlagInitBf16) != 0;
                 const std::int64_t init_off = detail::resolve_state_elem_offset(
                     args.initial_state_ptr, prim::readfirstlane(lds.epilogue_meta[0]),
                     hv, nvh, args.paged, kFwdStateFlagPagedInit);
-                load_state_to_htreg_8w_938(ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, 0, wave, r, g);
+                load_state_to_htreg<HtLayout::Contiguous>(ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, 0, wave, r, g);
             }
         }
 
@@ -3162,7 +2984,7 @@ void fwd_chunk_fused_ho_bv128_gfx938_kernel(FwdChunkHoArgs in_args) {
             const bool ht_bf16 = (args.paged.state_flags & kFwdStateFlagHtBf16) != 0;
             const std::int64_t ht_off = detail::resolve_state_elem_offset(
                 args.ht_ptr, epi_raw_seq, hv, nvh, args.paged, kFwdStateFlagPagedHt);
-            store_htreg_to_state_8w_938(ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, 0, wave, r, g);
+            store_htreg_to_state<HtLayout::Contiguous>(ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, 0, wave, r, g);
         }
         return;
     } else
@@ -3177,7 +2999,7 @@ void fwd_chunk_fused_ho_bv128_gfx938_kernel(FwdChunkHoArgs in_args) {
         // - V (direct-to-VGPR, 32B-coalesced) & A/S_qk prefetched behind Phase 2's 32 MMACs
         // - O transposed via 0%-BC qvo.o_lds -> 256B-coalesced global_store_dwordx4
         // ====================================================================
-        __shared__ ChunkHoLds128Gfx936 lds;
+        __shared__ ChunkHoLdsGfx936 lds;
         if (tid == 0) {
             lds.epilogue_meta[0] = raw_seq;
             lds.epilogue_meta[1] = write_ht ? 1 : 0;
@@ -3197,13 +3019,15 @@ void fwd_chunk_fused_ho_bv128_gfx938_kernel(FwdChunkHoArgs in_args) {
                 const std::int64_t seg_h0_off =
                     (static_cast<std::int64_t>(owner) * static_cast<std::int64_t>(nvh) +
                      static_cast<std::int64_t>(hv)) * 16384LL;
-                load_state_to_htreg_936(ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, 0, wave, r, g);
+                load_state_to_htreg<HtLayout::Interleaved>(
+                    ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, 0, wave, r, g);
             } else {
                 const bool is_bf16 = (args.paged.state_flags & kFwdStateFlagInitBf16) != 0;
                 const std::int64_t init_off = detail::resolve_state_elem_offset(
                     args.initial_state_ptr, prim::readfirstlane(lds.epilogue_meta[0]),
                     hv, nvh, args.paged, kFwdStateFlagPagedInit);
-                load_state_to_htreg_936(ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, 0, wave, r, g);
+                load_state_to_htreg<HtLayout::Interleaved>(
+                    ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, 0, wave, r, g);
             }
         }
 
@@ -3600,7 +3424,8 @@ void fwd_chunk_fused_ho_bv128_gfx938_kernel(FwdChunkHoArgs in_args) {
             const bool ht_bf16 = (args.paged.state_flags & kFwdStateFlagHtBf16) != 0;
             const std::int64_t ht_off = detail::resolve_state_elem_offset(
                 args.ht_ptr, epi_raw_seq, hv, nvh, args.paged, kFwdStateFlagPagedHt);
-            store_htreg_to_state_936(ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, 0, wave, r, g);
+            store_htreg_to_state<HtLayout::Interleaved>(
+                ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, 0, wave, r, g);
         }
         return;
     } else
