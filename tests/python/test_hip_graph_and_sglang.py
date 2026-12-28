@@ -1028,6 +1028,55 @@ def test_gpu_unified_rmsnorm_gated_fp8_and_qk_l2norm_oracle():
 
 
 @gpu_only
+@pytest.mark.parametrize("state_v_first", [False, True])
+@pytest.mark.parametrize(
+    "length,fuse_l2,state_bf16",
+    [(1, True, False), (31, False, True), (32, True, True), (33, False, False), (1189, False, True)],
+)
+def test_gpu_gdn_bv64_matches_bv128(length, fuse_l2, state_bf16, state_v_first):
+    """The two gfx936 inference tiles must agree on O and the updated state."""
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx936":
+        pytest.skip("gfx936 GDN tile layouts")
+
+    torch.manual_seed(73)
+    # One sequence with 32 value heads selects BV=64. Adding a second
+    # sequence reaches the BV=128 threshold without changing the first.
+    total = length + 17
+    qk = torch.randn(total, 32, 128, device="cuda")
+    if not fuse_l2:
+        qk = torch.nn.functional.normalize(qk, dim=-1)
+    q, k = qk.bfloat16().chunk(2, dim=1)
+    v = torch.randn(total, 64, 128, device="cuda", dtype=torch.bfloat16)[:, 32:]
+    g = -torch.rand(total, 32, device="cuda")
+    beta = torch.rand_like(g)
+    dtype = torch.bfloat16 if state_bf16 else torch.float32
+    initial = torch.randn(3, 32, 128, 128, device="cuda", dtype=dtype)
+    adapter = HybridLinearAttnAdapter("gdn", state_v_first=state_v_first, use_qk_l2norm=fuse_l2)
+
+    def run(inputs, slots, offsets):
+        pool = initial.clone()
+        out = adapter.extend(
+            *inputs,
+            ssm_states=pool,
+            cache_indices=torch.tensor(slots, device="cuda", dtype=torch.int32),
+            cu_seqlens=torch.tensor(offsets, device="cuda", dtype=torch.int64),
+            host_cu_seqlens=offsets,
+        )
+        return out, pool
+
+    tensors = (q, k, v, g, beta)
+    single, state = run([x[:length] for x in tensors], [2], [0, length])
+    batch, ref = run([x.contiguous() for x in tensors], [2, 0], [0, length, total])
+    assert torch.isfinite(single).all() and torch.isfinite(state[2]).all()
+    assert torch.equal(single.view(torch.int16), batch[:length].view(torch.int16))
+    bits = torch.int16 if state_bf16 else torch.int32
+    assert torch.equal(state[2].view(bits), ref[2].view(bits))
+    assert torch.equal(state[:2].view(bits), initial[:2].view(bits))
+    assert not torch.equal(state[2], initial[2])
+
+
+@gpu_only
 def test_gpu_unified_strided_gdn_extend_and_fused_recurrent():
     """Verify zero-copy strided GDN `extend` + `fused_recurrent_{gated_delta_rule,kda}` against FP64."""
     from test_autograd_oracle import fp64_gdn_kda_reference
