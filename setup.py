@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Mapping, Optional
 
 from setuptools import find_packages, setup
 from setuptools.command.build_py import build_py as _build_py
@@ -19,12 +21,73 @@ except ImportError:
     _bdist_wheel = None
 
 ROOT = Path(__file__).resolve().parent
-BASE_VERSION = "0.1.0"
+_PEP440_PUBLIC_RE = re.compile(
+    r"^(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?$"
+)
+_PEP440_LOCAL_RE = re.compile(r"^[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*$")
+
+
+def _read_default_version() -> str:
+    init_py = ROOT / "python" / "hcu_linear_attn" / "__init__.py"
+    text = init_py.read_text(encoding="utf-8")
+    match = re.search(r'^_DEFAULT_VERSION\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    if not match:
+        raise RuntimeError(f"Could not find _DEFAULT_VERSION in {init_py}")
+    return match.group(1)
+
+
+BASE_VERSION = _read_default_version()
+
+
+def resolve_package_version(
+    base_version: str = BASE_VERSION,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Resolve and validate a PEP 440 package version from base version and CI env vars.
+
+    Supported environment variables:
+      - HCU_LA_VERSION: public version override (e.g. '0.2.0', 'v0.2.0', '0.2.0rc1', '0.2.0.dev20261228').
+      - HCU_LA_LOCAL_VERSION: PEP 440 local identifier (e.g. 'rocm7.gfx938' or 'rocm7.gfx938.g9e1564d').
+      - HCU_LA_EXPECT_TAG: optional release tag guard (e.g. 'v0.2.0'); fails if public version mismatches.
+    """
+    src_env = os.environ if env is None else env
+    raw_ver = src_env.get("HCU_LA_VERSION", "").strip()
+    local = src_env.get("HCU_LA_LOCAL_VERSION", "").strip()
+    expect_tag = src_env.get("HCU_LA_EXPECT_TAG", "").strip()
+
+    if raw_ver:
+        if raw_ver.startswith(("v", "V")):
+            raw_ver = raw_ver[1:]
+        if "+" in raw_ver:
+            if local:
+                raise ValueError(
+                    f"HCU_LA_VERSION='{raw_ver}' already contains a local suffix; "
+                    f"do not also set HCU_LA_LOCAL_VERSION='{local}'"
+                )
+            public_ver, local = raw_ver.split("+", 1)
+        else:
+            public_ver = raw_ver
+    else:
+        public_ver = base_version.strip()
+
+    if not _PEP440_PUBLIC_RE.fullmatch(public_ver):
+        raise ValueError(f"Invalid PEP 440 public version: '{public_ver}'")
+    if local and not _PEP440_LOCAL_RE.fullmatch(local):
+        raise ValueError(f"Invalid PEP 440 local version identifier: '{local}'")
+
+    if expect_tag:
+        norm_tag = expect_tag[1:] if expect_tag.startswith(("v", "V")) else expect_tag
+        if norm_tag != public_ver:
+            raise ValueError(
+                f"Release tag mismatch: HCU_LA_EXPECT_TAG='{expect_tag}' "
+                f"does not match resolved public version '{public_ver}'"
+            )
+
+    return f"{public_ver}+{local}" if local else public_ver
 
 
 def _package_version() -> str:
-    local = os.environ.get("HCU_LA_LOCAL_VERSION", "").strip()
-    return f"{BASE_VERSION}+{local}" if local else BASE_VERSION
+    return resolve_package_version(BASE_VERSION, os.environ)
 
 
 def _detect_rocm_path() -> str:
@@ -116,16 +179,17 @@ if _bdist_wheel is not None:
     cmdclass["bdist_wheel"] = BdistWheelPlatform
 
 
-setup(
-    name="hcu-linear-attention",
-    version=_package_version(),
-    description="HCU Linear Attention (gfx936/gfx938) native BF16 GDN & KDA operator library (C11 ABI + PyTorch/FLA/SGLang)",
-    long_description=(ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").is_file() else "",
-    long_description_content_type="text/markdown",
-    license="Apache-2.0",
-    python_requires=">=3.8",
-    package_dir={"": "python"},
-    packages=find_packages(where="python"),
-    include_package_data=False,
-    cmdclass=cmdclass,
-)
+if __name__ == "__main__":
+    setup(
+        name="hcu-linear-attention",
+        version=_package_version(),
+        description="HCU Linear Attention (gfx936/gfx938) native BF16 GDN, KDA, Mamba-2, GDP & GDN-2 operator library (C11 ABI + PyTorch/FLA/SGLang)",
+        long_description=(ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").is_file() else "",
+        long_description_content_type="text/markdown",
+        license="Apache-2.0",
+        python_requires=">=3.8",
+        package_dir={"": "python"},
+        packages=find_packages(where="python"),
+        include_package_data=False,
+        cmdclass=cmdclass,
+    )

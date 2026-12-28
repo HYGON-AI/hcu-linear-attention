@@ -73,7 +73,7 @@ GFX_VERSION=936 pip wheel . --no-build-isolation -w dist/
 HCU_LA_PREBUILT_LIB=/path/to/build_938/libhcu_linear_attn.so pip wheel . --no-build-isolation -w dist/
 ```
 
-打包支持的环境变量：`GFX_VERSION`（`938` | `936`）、`ROCM_PATH` / `HIP_PATH` / `DTK_ROOT`、`CLANG_TOOLCHAIN_DIR`、`HCU_LA_PREBUILT_LIB`、`HCU_LA_BUILD_JOBS`、`HCU_LA_LOCAL_VERSION`、`HCU_LA_BUILD_INFO`。
+打包支持的环境变量：`GFX_VERSION`（`938` | `936`）、`ROCM_PATH` / `HIP_PATH` / `DTK_ROOT`、`CLANG_TOOLCHAIN_DIR`、`HCU_LA_PREBUILT_LIB`、`HCU_LA_BUILD_JOBS`、`HCU_LA_VERSION`、`HCU_LA_LOCAL_VERSION`、`HCU_LA_EXPECT_TAG`、`HCU_LA_BUILD_INFO`。
 
 ### 运行时动态库查找优先级（`hcu_linear_attn`）
 

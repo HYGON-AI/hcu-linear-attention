@@ -281,6 +281,53 @@ class TestUnifiedPythonWrapperContracts(unittest.TestCase):
         self.assertIn("/opt/dtk", setup_text)
         self.assertIn('name="hcu-linear-attention"', setup_text)
 
+    def test_wheel_version_resolution_and_tag_guard(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_hcu_la_setup", REPO_ROOT / "setup.py")
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(mod.BASE_VERSION, hcu_linear_attn._DEFAULT_VERSION)
+        self.assertEqual(mod.resolve_package_version("0.1.0", {}), "0.1.0")
+        self.assertEqual(
+            mod.resolve_package_version("0.1.0", {"HCU_LA_LOCAL_VERSION": "rocm7.gfx938"}),
+            "0.1.0+rocm7.gfx938",
+        )
+        self.assertEqual(
+            mod.resolve_package_version(
+                "0.1.0",
+                {"HCU_LA_VERSION": "v0.2.0", "HCU_LA_LOCAL_VERSION": "rocm7.gfx936", "HCU_LA_EXPECT_TAG": "v0.2.0"},
+            ),
+            "0.2.0+rocm7.gfx936",
+        )
+        self.assertEqual(
+            mod.resolve_package_version(
+                "0.1.0",
+                {"HCU_LA_VERSION": "0.2.0rc1", "HCU_LA_LOCAL_VERSION": "rocm7.gfx938", "HCU_LA_EXPECT_TAG": "v0.2.0rc1"},
+            ),
+            "0.2.0rc1+rocm7.gfx938",
+        )
+        self.assertEqual(
+            mod.resolve_package_version(
+                "0.1.0",
+                {"HCU_LA_VERSION": "0.2.0.dev20261228", "HCU_LA_LOCAL_VERSION": "rocm7.gfx938.g9e1564d"},
+            ),
+            "0.2.0.dev20261228+rocm7.gfx938.g9e1564d",
+        )
+        with self.assertRaises(ValueError):
+            mod.resolve_package_version("0.1.0", {"HCU_LA_VERSION": "v0.2.0", "HCU_LA_EXPECT_TAG": "v0.3.0"})
+        with self.assertRaises(ValueError):
+            mod.resolve_package_version("0.1.0", {"HCU_LA_VERSION": "not-a-version"})
+        with self.assertRaises(ValueError):
+            mod.resolve_package_version("0.1.0", {"HCU_LA_LOCAL_VERSION": "rocm7_bad-char"})
+        with self.assertRaises(ValueError):
+            mod.resolve_package_version(
+                "0.1.0", {"HCU_LA_VERSION": "0.2.0+rocm7", "HCU_LA_LOCAL_VERSION": "gfx938"}
+            )
+
     def test_super_decode_wrapper_contracts(self) -> None:
         try:
             import torch
