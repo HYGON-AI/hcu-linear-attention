@@ -549,7 +549,7 @@ HcuLaStatus validate_bwd_params(const HcuLaBwdParams* p) noexcept {
         !push(p->dbeta_ptr, dbeta_b, true) ||
         !push(p->dw_ptr, dw_b, true) ||
         !push(p->dz_ptr, dz_b, true) ||
-        !push(p->dd_skip_ptr, hv * 4u, true) ||
+        !push(p->dd_skip_ptr, (p->fusion.d_skip_per_channel != 0 ? (hv * dv * 4u) : (hv * 4u)), true) ||
         !push(p->dh0_ptr, dh0_b, true) ||
         !push(p->workspace_ptr, p->workspace_bytes, true)) {
         return HCU_LA_STATUS_INVALID_VALUE;
@@ -851,7 +851,10 @@ std::size_t compute_bwd_workspace_bytes(const HcuLaBwdParams* p) noexcept {
     // Scalar-decay family (GDN / GDP / Mamba-2): matches shrunk yw_scratch + qk_tqm_scratch contract
     std::size_t ws = 0;
     ws += align_up(chunks * hv * 8192u * 2u, 256u);  // yw_scratch (aliased in-place for dq/dk_expanded)
-    ws += align_up(chunks * hq * 5120u, 256u);       // qk_tqm_scratch
+    const std::size_t qk_sc_raw = (chunks * hq * 5120u >= chunks * hv * 8u)
+        ? (chunks * hq * 5120u)
+        : (chunks * hv * 8u);
+    ws += align_up(qk_sc_raw, 256u);                 // qk_tqm_scratch (safe even for gva > 640)
     if (p->ckpt_mode != HCU_LA_CKPT_FULL_WITH_H) {
         const auto dk = static_cast<std::size_t>(t.head_dim_k);
         const auto dv = static_cast<std::size_t>(t.head_dim_v);
@@ -1015,7 +1018,7 @@ HcuLaStatus validate_super_decode_params(const HcuLaSuperDecodeParams* p) noexce
         !std::isfinite(p->rms_eps) || p->rms_eps < 0.0f) {
         return HCU_LA_STATUS_INVALID_VALUE;
     }
-    if (p->variant != HCU_LA_VARIANT_GDN) {
+    if (p->variant != HCU_LA_VARIANT_GDN && p->variant != HCU_LA_VARIANT_KDA) {
         return HCU_LA_STATUS_UNSUPPORTED;
     }
     if (p->batch_size == 0) {
@@ -1060,9 +1063,12 @@ HcuLaStatus validate_super_decode_params(const HcuLaSuperDecodeParams* p) noexce
         return HCU_LA_STATUS_INVALID_VALUE;
     }
 
+    const bool is_kda = (p->variant == HCU_LA_VARIANT_KDA);
     const auto b = static_cast<std::size_t>(p->batch_size);
     const auto hq = static_cast<std::size_t>(p->num_query_heads);
     const auto hv = static_cast<std::size_t>(p->num_value_heads);
+    const std::size_t min_a_elems = is_kda ? (hv * 128u) : hv;
+    const std::size_t dt_elems = is_kda ? (hv * 128u) : hv;
     const auto slots = static_cast<std::size_t>(p->num_state_slots > 0 ? p->num_state_slots : p->batch_size);
     const std::size_t ssm_elem = (p->flags & HCU_LA_SUPER_DECODE_FLAG_SSM_IS_BF16) ? 2u : 4u;
     const std::size_t ab_elem = (p->flags & HCU_LA_SUPER_DECODE_FLAG_AB_IS_FP32) ? 4u : 2u;
@@ -1077,14 +1083,14 @@ HcuLaStatus validate_super_decode_params(const HcuLaSuperDecodeParams* p) noexce
     const std::size_t z_row_elems =
         p->z_row_stride_elems > 0 ? static_cast<std::size_t>(p->z_row_stride_elems) : (hv * 128u);
     const std::size_t a_row_elems =
-        p->a_row_stride_elems > 0 ? static_cast<std::size_t>(p->a_row_stride_elems) : hv;
+        p->a_row_stride_elems > 0 ? static_cast<std::size_t>(p->a_row_stride_elems) : min_a_elems;
     const std::size_t b_row_elems =
         p->b_row_stride_elems > 0 ? static_cast<std::size_t>(p->b_row_stride_elems) : hv;
     const std::size_t out_row_elems =
         p->out_row_stride_elems > 0 ? static_cast<std::size_t>(p->out_row_stride_elems) : (hv * 128u);
     if (q_row_elems < hq * 128u || k_row_elems < hq * 128u ||
         v_row_elems < hv * 128u || (p->z_ptr != nullptr && z_row_elems < hv * 128u) ||
-        a_row_elems < hv || b_row_elems < hv || out_row_elems < hv * 128u) {
+        a_row_elems < min_a_elems || b_row_elems < hv || out_row_elems < hv * 128u) {
         return HCU_LA_STATUS_INVALID_VALUE;
     }
 
@@ -1094,7 +1100,7 @@ HcuLaStatus validate_super_decode_params(const HcuLaSuperDecodeParams* p) noexce
         !strided_span_bytes(b, k_row_elems, hq * 128u, 2u, &k_b) ||
         !strided_span_bytes(b, v_row_elems, hv * 128u, 2u, &v_b) ||
         (p->z_ptr != nullptr && !strided_span_bytes(b, z_row_elems, hv * 128u, 2u, &z_b)) ||
-        !strided_span_bytes(b, a_row_elems, hv, ab_elem, &a_b) ||
+        !strided_span_bytes(b, a_row_elems, min_a_elems, ab_elem, &a_b) ||
         !strided_span_bytes(b, b_row_elems, hv, ab_elem, &b_b) ||
         mul3_overflow(slots, ssm_slot_elems, ssm_elem, &ssm_b) ||
         !strided_span_bytes(b, out_row_elems, hv * 128u, 2u, &out_b)) {
@@ -1122,7 +1128,7 @@ HcuLaStatus validate_super_decode_params(const HcuLaSuperDecodeParams* p) noexce
         !push(p->a_ptr, a_b, false) ||
         !push(p->b_ptr, b_b, false) ||
         !push(p->a_log_ptr, hv * 4u, false) ||
-        !push(p->dt_bias_ptr, hv * ((p->flags & HCU_LA_SUPER_DECODE_FLAG_DT_BIAS_IS_FP32) ? 4u : 2u), false) ||
+        !push(p->dt_bias_ptr, dt_elems * ((p->flags & HCU_LA_SUPER_DECODE_FLAG_DT_BIAS_IS_FP32) ? 4u : 2u), false) ||
         !push(p->ssm_state_ptr, ssm_b, true) ||
         !push(p->out_ptr, out_b, true)) {
         return HCU_LA_STATUS_INVALID_VALUE;

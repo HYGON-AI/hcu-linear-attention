@@ -63,6 +63,7 @@ except ImportError:
 if HAS_TORCH:
     from hcu_linear_attn.fla_backend import (
         chunk_gated_delta_rule,
+        chunk_gdn2,
         chunk_gdp,
         chunk_kda,
         chunk_mamba2,
@@ -1044,79 +1045,114 @@ def test_gpu_kda_high_coupling_schur_and_extreme_rawgate_oracle(ckpt_mode):
 @pytest.mark.parametrize("dk,dv", [(64, 64), (64, 128), (128, 64), (128, 128)])
 @pytest.mark.parametrize("with_d_z", [False, True])
 def test_gpu_mamba2_autograd_fp64_oracle_hook(dk, dv, with_d_z):
-    """Parameterized Mamba-2 SSD GPU FP64 oracle hook (auto-activates once Mamba-2 C kernels land)."""
+    """Parameterized Mamba-2 SSD GPU FP64 oracle + 2-pass bit-exactness verification."""
     device = torch.device("cuda")
     torch.manual_seed(20261218)
     b, t_seq, hq, hv = 2, 65, 2, 4
     scale = 1.0 / math.sqrt(dk)
 
-    q = (torch.randn(b, t_seq, hq, dk, device=device) * 0.25).to(torch.bfloat16).requires_grad_(True)
-    k = (torch.randn(b, t_seq, hq, dk, device=device) * 0.25).to(torch.bfloat16).requires_grad_(True)
-    v = (torch.randn(b, t_seq, hv, dv, device=device) * 0.25).to(torch.bfloat16).requires_grad_(True)
-    g = (-torch.rand(b, t_seq, hv, device=device, dtype=torch.float32) * 0.4 - 0.02).requires_grad_(True)
-    beta = (torch.rand(b, t_seq, hv, device=device, dtype=torch.float32) * 0.8 + 0.05).requires_grad_(True)
-    h0 = (torch.randn(b, hv, dk, dv, device=device, dtype=torch.float32) * 0.15).requires_grad_(True)
-    d_skip = torch.randn(hv, device=device, dtype=torch.float32, requires_grad=True) if with_d_z else None
-    z_gate = (torch.randn(b, t_seq, hv, dv, device=device) * 0.5).to(torch.bfloat16).requires_grad_(True) if with_d_z else None
+    q_raw = (torch.randn(b, t_seq, hq, dk, device=device) * 0.25).to(torch.bfloat16)
+    k_raw = (torch.randn(b, t_seq, hq, dk, device=device) * 0.25).to(torch.bfloat16)
+    v_raw = (torch.randn(b, t_seq, hv, dv, device=device) * 0.25).to(torch.bfloat16)
+    g_raw = -torch.rand(b, t_seq, hv, device=device, dtype=torch.float32) * 0.4 - 0.02
+    beta_raw = torch.rand(b, t_seq, hv, device=device, dtype=torch.float32) * 0.8 + 0.05
+    h0_raw = torch.randn(b, hv, dk, dv, device=device, dtype=torch.float32) * 0.15
+    d_raw = torch.randn(hv, device=device, dtype=torch.float32) if with_d_z else None
+    z_raw = (torch.randn(b, t_seq, hv, dv, device=device) * 0.5).to(torch.bfloat16) if with_d_z else None
     do = (torch.randn(b, t_seq, hv, dv, device=device) * 0.25).to(torch.bfloat16)
     dht = torch.randn(b, hv, dk, dv, device=device, dtype=torch.float32) * 0.15
 
-    try:
+    outs_passes = []
+    grads_passes = []
+    for _ in range(2):
+        q = q_raw.clone().requires_grad_(True)
+        k = k_raw.clone().requires_grad_(True)
+        v = v_raw.clone().requires_grad_(True)
+        g = g_raw.clone().requires_grad_(True)
+        beta = beta_raw.clone().requires_grad_(True)
+        h0 = h0_raw.clone().requires_grad_(True)
+        d_skip = d_raw.clone().requires_grad_(True) if d_raw is not None else None
+        z_gate = z_raw.clone().requires_grad_(True) if z_raw is not None else None
         o, ht = chunk_mamba2(
             q, k, v, g, beta, d_skip=d_skip, z_gate=z_gate, scale=scale, initial_state=h0, output_final_state=True
         )
         assert ht is not None
         torch.autograd.backward((o, ht), (do, dht))
         torch.cuda.synchronize()
-    except HcuLaError as exc:
-        if exc.status == int(HcuLaStatus.UNSUPPORTED):
-            pytest.skip(f"Mamba-2 kernels not yet merged into loaded libhcu_linear_attn.so: {exc}")
-        raise
+        outs_passes.append((o.detach().clone(), ht.detach().clone()))
+        grads_passes.append(
+            (
+                q.grad.detach().clone(),
+                k.grad.detach().clone(),
+                v.grad.detach().clone(),
+                g.grad.detach().clone(),
+                beta.grad.detach().clone(),
+                h0.grad.detach().clone(),
+                d_skip.grad.detach().clone() if d_skip is not None else None,
+                z_gate.grad.detach().clone() if z_gate is not None else None,
+            )
+        )
 
-    rq = q.detach().cpu().to(torch.float64).requires_grad_(True)
-    rk = k.detach().cpu().to(torch.float64).requires_grad_(True)
-    rv = v.detach().cpu().to(torch.float64).requires_grad_(True)
-    rg = g.detach().cpu().to(torch.float64).requires_grad_(True)
-    rb = beta.detach().cpu().to(torch.float64).requires_grad_(True)
-    rh0 = h0.detach().cpu().to(torch.float64).requires_grad_(True)
-    rd = d_skip.detach().cpu().to(torch.float64).requires_grad_(True) if d_skip is not None else None
-    rz = z_gate.detach().cpu().to(torch.float64).requires_grad_(True) if z_gate is not None else None
+    assert torch.equal(outs_passes[0][0], outs_passes[1][0]), "MAMBA2 FWD O non-deterministic"
+    assert torch.equal(outs_passes[0][1], outs_passes[1][1]), "MAMBA2 FWD ht non-deterministic"
+    for idx, name in enumerate(("dQ", "dK", "dV", "dG", "dBeta", "dH0", "dD", "dZ")):
+        if grads_passes[0][idx] is not None:
+            assert torch.equal(grads_passes[0][idx], grads_passes[1][idx]), f"MAMBA2 BWD {name} non-deterministic"
+
+    rq = q_raw.cpu().to(torch.float64).requires_grad_(True)
+    rk = k_raw.cpu().to(torch.float64).requires_grad_(True)
+    rv = v_raw.cpu().to(torch.float64).requires_grad_(True)
+    rg = g_raw.cpu().to(torch.float64).requires_grad_(True)
+    rb = beta_raw.cpu().to(torch.float64).requires_grad_(True)
+    rh0 = h0_raw.cpu().to(torch.float64).requires_grad_(True)
+    rd = d_raw.cpu().to(torch.float64).requires_grad_(True) if d_raw is not None else None
+    rz = z_raw.cpu().to(torch.float64).requires_grad_(True) if z_raw is not None else None
     ro, rht = fp64_mamba2_reference(q=rq, k=rk, v=rv, g=rg, beta=rb, d_skip=rd, z_gate=rz, scale=scale, initial_state=rh0)
     torch.autograd.backward((ro, rht), (do.cpu().to(torch.float64), dht.cpu().to(torch.float64)))
 
-    _assert_oracle_close("MAMBA2.O", o, ro, 0.008)
-    _assert_oracle_close("MAMBA2.ht", ht, rht, 0.008)
-    _assert_oracle_close("MAMBA2.dQ", q.grad, rq.grad, 0.008)
-    _assert_oracle_close("MAMBA2.dK", k.grad, rk.grad, 0.008)
-    _assert_oracle_close("MAMBA2.dV", v.grad, rv.grad, 0.008)
-    _assert_oracle_close("MAMBA2.dH0", h0.grad, rh0.grad, 0.008)
-    _assert_oracle_close("MAMBA2.dG", g.grad, rg.grad, 0.02)
-    _assert_oracle_close("MAMBA2.dBeta", beta.grad, rb.grad, 0.02)
+    o_gpu, ht_gpu = outs_passes[0]
+    dq, dk_g, dv_g, dg, dbeta, dh0, dd, dz = grads_passes[0]
+    _assert_oracle_close("MAMBA2.O", o_gpu, ro, 0.008)
+    _assert_oracle_close("MAMBA2.ht", ht_gpu, rht, 0.008)
+    _assert_oracle_close("MAMBA2.dQ", dq, rq.grad, 0.008)
+    _assert_oracle_close("MAMBA2.dK", dk_g, rk.grad, 0.008)
+    _assert_oracle_close("MAMBA2.dV", dv_g, rv.grad, 0.008)
+    _assert_oracle_close("MAMBA2.dH0", dh0, rh0.grad, 0.008)
+    _assert_oracle_close("MAMBA2.dG", dg, rg.grad, 0.02)
+    _assert_oracle_close("MAMBA2.dBeta", dbeta, rb.grad, 0.02)
     if with_d_z:
-        _assert_oracle_close("MAMBA2.dD", d_skip.grad, rd.grad, 0.02)
-        _assert_oracle_close("MAMBA2.dZ", z_gate.grad, rz.grad, 0.02)
+        _assert_oracle_close("MAMBA2.dD", dd, rd.grad, 0.02)
+        _assert_oracle_close("MAMBA2.dZ", dz, rz.grad, 0.02)
 
 
 @gpu_only
 @pytest.mark.parametrize("nh", [2, 3, 4])
 @pytest.mark.parametrize("allow_neg_eigval", [False, True])
 def test_gpu_gdp_autograd_fp64_oracle_hook(nh, allow_neg_eigval):
-    """Parameterized GDP GPU FP64 oracle hook (auto-activates once GDP C kernels land)."""
+    """Parameterized GDP GPU FP64 oracle + 2-pass bit-exactness verification."""
     device = torch.device("cuda")
     torch.manual_seed(20261219)
     b, t_seq, hq, hv, dk, dv = 2, 21, 2, 4, 128, 128
     scale = 1.0 / math.sqrt(dk)
 
-    q = (torch.randn(b, t_seq, hq, dk, device=device) * 0.25).to(torch.bfloat16).requires_grad_(True)
-    k = (torch.randn(b, t_seq * nh, hq, dk, device=device) * 0.25).to(torch.bfloat16).requires_grad_(True)
-    v = (torch.randn(b, t_seq * nh, hv, dv, device=device) * 0.25).to(torch.bfloat16).requires_grad_(True)
-    g = (-torch.rand(b, t_seq, hv, device=device, dtype=torch.float32) * 0.4 - 0.02).requires_grad_(True)
-    beta = (torch.rand(b, t_seq * nh, hv, device=device, dtype=torch.float32) * 0.8 + 0.05).requires_grad_(True)
-    h0 = (torch.randn(b, hv, dk, dv, device=device, dtype=torch.float32) * 0.15).requires_grad_(True)
+    q_raw = (torch.randn(b, t_seq, hq, dk, device=device) * 0.25).to(torch.bfloat16)
+    k_raw = (torch.randn(b, t_seq * nh, hq, dk, device=device) * 0.25).to(torch.bfloat16)
+    v_raw = (torch.randn(b, t_seq * nh, hv, dv, device=device) * 0.25).to(torch.bfloat16)
+    g_raw = -torch.rand(b, t_seq, hv, device=device, dtype=torch.float32) * 0.4 - 0.02
+    beta_raw = torch.rand(b, t_seq * nh, hv, device=device, dtype=torch.float32) * 0.8 + 0.05
+    h0_raw = torch.randn(b, hv, dk, dv, device=device, dtype=torch.float32) * 0.15
     do = (torch.randn(b, t_seq, hv, dv, device=device) * 0.25).to(torch.bfloat16)
     dht = torch.randn(b, hv, dk, dv, device=device, dtype=torch.float32) * 0.15
 
-    try:
+    outs_passes = []
+    grads_passes = []
+    for _ in range(2):
+        q = q_raw.clone().requires_grad_(True)
+        k = k_raw.clone().requires_grad_(True)
+        v = v_raw.clone().requires_grad_(True)
+        g = g_raw.clone().requires_grad_(True)
+        beta = beta_raw.clone().requires_grad_(True)
+        h0 = h0_raw.clone().requires_grad_(True)
         o, ht = chunk_gdp(
             q,
             k,
@@ -1133,17 +1169,20 @@ def test_gpu_gdp_autograd_fp64_oracle_hook(nh, allow_neg_eigval):
         assert ht is not None
         torch.autograd.backward((o, ht), (do, dht))
         torch.cuda.synchronize()
-    except HcuLaError as exc:
-        if exc.status == int(HcuLaStatus.UNSUPPORTED):
-            pytest.skip(f"GDP kernels not yet merged into loaded libhcu_linear_attn.so: {exc}")
-        raise
+        outs_passes.append((o.detach().clone(), ht.detach().clone()))
+        grads_passes.append(tuple(t.grad.detach().clone() for t in (q, k, v, g, beta, h0)))
 
-    rq = q.detach().cpu().to(torch.float64).requires_grad_(True)
-    rk = k.detach().cpu().to(torch.float64).requires_grad_(True)
-    rv = v.detach().cpu().to(torch.float64).requires_grad_(True)
-    rg = g.detach().cpu().to(torch.float64).requires_grad_(True)
-    rb = beta.detach().cpu().to(torch.float64).requires_grad_(True)
-    rh0 = h0.detach().cpu().to(torch.float64).requires_grad_(True)
+    assert torch.equal(outs_passes[0][0], outs_passes[1][0]), "GDP FWD O non-deterministic"
+    assert torch.equal(outs_passes[0][1], outs_passes[1][1]), "GDP FWD ht non-deterministic"
+    for idx, name in enumerate(("dQ", "dK", "dV", "dG", "dBeta", "dH0")):
+        assert torch.equal(grads_passes[0][idx], grads_passes[1][idx]), f"GDP BWD {name} non-deterministic"
+
+    rq = q_raw.cpu().to(torch.float64).requires_grad_(True)
+    rk = k_raw.cpu().to(torch.float64).requires_grad_(True)
+    rv = v_raw.cpu().to(torch.float64).requires_grad_(True)
+    rg = g_raw.cpu().to(torch.float64).requires_grad_(True)
+    rb = beta_raw.cpu().to(torch.float64).requires_grad_(True)
+    rh0 = h0_raw.cpu().to(torch.float64).requires_grad_(True)
     ro, rht = fp64_gdp_reference(
         q=rq,
         k=rk,
@@ -1158,11 +1197,241 @@ def test_gpu_gdp_autograd_fp64_oracle_hook(nh, allow_neg_eigval):
     )
     torch.autograd.backward((ro, rht), (do.cpu().to(torch.float64), dht.cpu().to(torch.float64)))
 
-    _assert_oracle_close("GDP.O", o, ro, 0.008)
-    _assert_oracle_close("GDP.ht", ht, rht, 0.008)
-    _assert_oracle_close("GDP.dQ", q.grad, rq.grad, 0.008)
-    _assert_oracle_close("GDP.dK", k.grad, rk.grad, 0.008)
-    _assert_oracle_close("GDP.dV", v.grad, rv.grad, 0.008)
-    _assert_oracle_close("GDP.dH0", h0.grad, rh0.grad, 0.008)
-    _assert_oracle_close("GDP.dG", g.grad, rg.grad, 0.02)
-    _assert_oracle_close("GDP.dBeta", beta.grad, rb.grad, 0.02)
+    o_gpu, ht_gpu = outs_passes[0]
+    dq, dk_g, dv_g, dg, dbeta, dh0 = grads_passes[0]
+    _assert_oracle_close("GDP.O", o_gpu, ro, 0.008)
+    _assert_oracle_close("GDP.ht", ht_gpu, rht, 0.008)
+    _assert_oracle_close("GDP.dQ", dq, rq.grad, 0.008)
+    _assert_oracle_close("GDP.dK", dk_g, rk.grad, 0.008)
+    _assert_oracle_close("GDP.dV", dv_g, rv.grad, 0.008)
+    _assert_oracle_close("GDP.dH0", dh0, rh0.grad, 0.008)
+    _assert_oracle_close("GDP.dG", dg, rg.grad, 0.02)
+    _assert_oracle_close("GDP.dBeta", dbeta, rb.grad, 0.02)
+
+
+@gpu_only
+@pytest.mark.parametrize("ckpt_mode", [HcuLaCkptMode.NONE_RECOMPUTE, HcuLaCkptMode.FACTORS_ONLY, HcuLaCkptMode.FULL_WITH_H])
+@pytest.mark.parametrize("safe_gate", [False, True])
+@pytest.mark.parametrize("varlen", [False, True])
+def test_gpu_gdn2_autograd_fp64_oracle(ckpt_mode, safe_gate, varlen):
+    """Verify GDN-2 FWD+BWD across all 3 checkpoint modes, active kkt_frob SAFE_GATE, varlen, and 2-pass bit-exactness."""
+    device = torch.device("cuda")
+    torch.manual_seed(20261229)
+    hq, hv, dk, dv = 2, 4, 128, 128
+    scale = 1.0 / math.sqrt(dk)
+
+    if varlen:
+        host_cu = [0, 33, 65]
+        cu = torch.tensor(host_cu, device=device, dtype=torch.int64)
+        b, t_seq, nseq = 1, 65, 2
+    else:
+        host_cu = None
+        cu = None
+        b, t_seq, nseq = 2, 65, 2
+
+    use_l2norm = not safe_gate
+    fuse_sig = True
+    allow_neg = True
+
+    q_raw = (torch.randn(b, t_seq, hq, dk, device=device) * 0.28).to(torch.bfloat16)
+    if safe_gate:
+        # Drive active kkt_frob clamping (s = sum(b_eff * k^2) > tau = 2.0) on a majority of tokens!
+        k_raw = (torch.randn(b, t_seq, hq, dk, device=device) * 0.35 + 0.15).to(torch.bfloat16)
+        beta_raw = torch.randn(b, t_seq, hv, dk, device=device, dtype=torch.float32) * 0.5 + 0.8
+    else:
+        k_raw = (torch.randn(b, t_seq, hq, dk, device=device) * 0.28).to(torch.bfloat16)
+        beta_raw = torch.randn(b, t_seq, hv, dk, device=device, dtype=torch.float32) * 0.6
+    v_raw = (torch.randn(b, t_seq, hv, dv, device=device) * 0.28).to(torch.bfloat16)
+    g_raw = -torch.rand(b, t_seq, hv, dk, device=device, dtype=torch.float32) * 0.35 - 0.02
+    w_raw = torch.randn(b, t_seq, hv, dv, device=device, dtype=torch.float32) * 0.6
+    h0_raw = torch.randn(nseq, hv, dk, dv, device=device, dtype=torch.float32) * 0.15
+    do_raw = (torch.randn(b, t_seq, hv, dv, device=device) * 0.28).to(torch.bfloat16)
+    dht_raw = torch.randn(nseq, hv, dk, dv, device=device, dtype=torch.float32) * 0.15
+
+    outs_passes = []
+    grads_passes = []
+    for _ in range(2):
+        q = q_raw.clone().requires_grad_(True)
+        k = k_raw.clone().requires_grad_(True)
+        v = v_raw.clone().requires_grad_(True)
+        g = g_raw.clone().requires_grad_(True)
+        beta = beta_raw.clone().requires_grad_(True)
+        w = w_raw.clone().requires_grad_(True)
+        h0 = h0_raw.clone().requires_grad_(True)
+        o, ht = chunk_gdn2(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            w,
+            safe_gate=safe_gate,
+            allow_neg_eigval=allow_neg,
+            fuse_beta_sigmoid=fuse_sig,
+            use_qk_l2norm=use_l2norm,
+            scale=scale,
+            initial_state=h0,
+            output_final_state=True,
+            cu_seqlens=cu,
+            host_cu_seqlens=host_cu,
+            checkpoint_mode=ckpt_mode,
+        )
+        assert ht is not None
+        torch.autograd.backward((o, ht), (do_raw, dht_raw))
+        torch.cuda.synchronize()
+        outs_passes.append((o.detach().clone(), ht.detach().clone()))
+        grads_passes.append(tuple(t.grad.detach().clone() for t in (q, k, v, g, beta, w, h0)))
+
+    assert torch.equal(outs_passes[0][0], outs_passes[1][0]), "GDN2 FWD O non-deterministic"
+    assert torch.equal(outs_passes[0][1], outs_passes[1][1]), "GDN2 FWD ht non-deterministic"
+    for idx, name in enumerate(("dQ", "dK", "dV", "dG", "dBeta", "dW", "dH0")):
+        assert torch.equal(grads_passes[0][idx], grads_passes[1][idx]), f"GDN2 BWD {name} non-deterministic"
+
+    rq = q_raw.cpu().to(torch.float64).requires_grad_(True)
+    rk = k_raw.cpu().to(torch.float64).requires_grad_(True)
+    rv = v_raw.cpu().to(torch.float64).requires_grad_(True)
+    rg = g_raw.cpu().to(torch.float64).requires_grad_(True)
+    rb = beta_raw.cpu().to(torch.float64).requires_grad_(True)
+    rw = w_raw.cpu().to(torch.float64).requires_grad_(True)
+    rh0 = h0_raw.cpu().to(torch.float64).requires_grad_(True)
+    ro, rht = fp64_gdn2_reference(
+        q=rq,
+        k=rk,
+        v=rv,
+        g=rg,
+        beta=rb,
+        write_w=rw,
+        scale=scale,
+        initial_state=rh0,
+        use_qk_l2norm=use_l2norm,
+        fuse_beta_sigmoid=fuse_sig,
+        allow_neg_eigval=allow_neg,
+        safe_gate=safe_gate,
+        cu_seqlens=host_cu,
+    )
+    torch.autograd.backward((ro, rht), (do_raw.cpu().to(torch.float64), dht_raw.cpu().to(torch.float64)))
+
+    o_gpu, ht_gpu = outs_passes[0]
+    dq, dk_g, dv_g, dg, dbeta, dw, dh0 = grads_passes[0]
+    _assert_oracle_close("GDN2.O", o_gpu, ro, 0.008)
+    _assert_oracle_close("GDN2.ht", ht_gpu, rht, 0.008)
+    _assert_oracle_close("GDN2.dQ", dq, rq.grad, 0.008)
+    _assert_oracle_close("GDN2.dK", dk_g, rk.grad, 0.008)
+    _assert_oracle_close("GDN2.dV", dv_g, rv.grad, 0.008)
+    _assert_oracle_close("GDN2.dH0", dh0, rh0.grad, 0.008)
+    _assert_oracle_close("GDN2.dG", dg, rg.grad, 0.02)
+    _assert_oracle_close("GDN2.dBeta", dbeta, rb.grad, 0.02)
+    _assert_oracle_close("GDN2.dW", dw, rw.grad, 0.02)
+
+
+@gpu_only
+def test_gpu_gdn2_bwd_cold_rescue_and_high_gva_regression():
+    """Regression: GDN-2 BWD cold-rescue path (|g_last| > 80) + Mamba-2/GDP gva=24 > 20 & padded varlen d_skip."""
+    device = torch.device("cuda")
+    torch.manual_seed(20261231)
+
+    # 1. GDN-2 BWD wide-span decay forcing is_cold (|g_last| > 80 in base-2 log)
+    b, t_seq, hq, hv, dk, dv = 1, 37, 1, 2, 128, 128
+    scale = 1.0 / math.sqrt(dk)
+    q = (torch.randn(b, t_seq, hq, dk, device=device) * 0.25).to(torch.bfloat16).requires_grad_(True)
+    k = (torch.randn(b, t_seq, hq, dk, device=device) * 0.25).to(torch.bfloat16).requires_grad_(True)
+    v = (torch.randn(b, t_seq, hv, dv, device=device) * 0.25).to(torch.bfloat16).requires_grad_(True)
+    # Natural-log g around -2.6/tok => ~ -83.2 nat (~ -120 log2) over 32 tokens => triggers is_cold!
+    g = (-torch.rand(b, t_seq, hv, dk, device=device, dtype=torch.float32) * 1.6 - 1.8).requires_grad_(True)
+    beta = (torch.randn(b, t_seq, hv, dk, device=device, dtype=torch.float32) * 0.4).requires_grad_(True)
+    w = (torch.randn(b, t_seq, hv, dv, device=device, dtype=torch.float32) * 0.4).requires_grad_(True)
+    h0 = (torch.randn(b, hv, dk, dv, device=device, dtype=torch.float32) * 0.1).requires_grad_(True)
+    do = (torch.randn(b, t_seq, hv, dv, device=device) * 0.25).to(torch.bfloat16)
+    dht = torch.randn(b, hv, dk, dv, device=device, dtype=torch.float32) * 0.1
+
+    o, ht = chunk_gdn2(
+        q, k, v, g, beta, w,
+        safe_gate=False, allow_neg_eigval=True, fuse_beta_sigmoid=True, use_qk_l2norm=True,
+        scale=scale, initial_state=h0, output_final_state=True,
+    )
+    torch.autograd.backward((o, ht), (do, dht))
+    torch.cuda.synchronize()
+
+    rq = q.detach().cpu().to(torch.float64).requires_grad_(True)
+    rk = k.detach().cpu().to(torch.float64).requires_grad_(True)
+    rv = v.detach().cpu().to(torch.float64).requires_grad_(True)
+    rg = g.detach().cpu().to(torch.float64).requires_grad_(True)
+    rb = beta.detach().cpu().to(torch.float64).requires_grad_(True)
+    rw = w.detach().cpu().to(torch.float64).requires_grad_(True)
+    rh0 = h0.detach().cpu().to(torch.float64).requires_grad_(True)
+    ro, rht = fp64_gdn2_reference(
+        q=rq, k=rk, v=rv, g=rg, beta=rb, write_w=rw,
+        scale=scale, initial_state=rh0, use_qk_l2norm=True, fuse_beta_sigmoid=True, allow_neg_eigval=True,
+    )
+    torch.autograd.backward((ro, rht), (do.cpu().to(torch.float64), dht.cpu().to(torch.float64)))
+    _assert_oracle_close("GDN2.cold.O", o, ro, 0.008)
+    _assert_oracle_close("GDN2.cold.dQ", q.grad, rq.grad, 0.008)
+    _assert_oracle_close("GDN2.cold.dK", k.grad, rk.grad, 0.008)
+    _assert_oracle_close("GDN2.cold.dV", v.grad, rv.grad, 0.008)
+    _assert_oracle_close("GDN2.cold.dG", g.grad, rg.grad, 0.02)
+    _assert_oracle_close("GDN2.cold.dBeta", beta.grad, rb.grad, 0.02)
+
+    # 2. Mamba-2 & GDP high-GVA (gva=24 > 20) 2-pass bit-exactness & oracle check
+    hv_hi = 24
+    qm = (torch.randn(1, 35, 1, 128, device=device) * 0.25).to(torch.bfloat16)
+    km = (torch.randn(1, 35, 1, 128, device=device) * 0.25).to(torch.bfloat16)
+    vm = (torch.randn(1, 35, hv_hi, 128, device=device) * 0.25).to(torch.bfloat16)
+    gm = -torch.rand(1, 35, hv_hi, device=device, dtype=torch.float32) * 0.25 - 0.02
+    bm = torch.rand(1, 35, hv_hi, device=device, dtype=torch.float32) * 0.7 + 0.1
+    dom = (torch.randn(1, 35, hv_hi, 128, device=device) * 0.25).to(torch.bfloat16)
+    dk_passes = []
+    for _ in range(2):
+        qq, kk, vv, gg, bb = [t.clone().requires_grad_(True) for t in (qm, km, vm, gm, bm)]
+        om, _ = chunk_mamba2(qq, kk, vv, gg, bb, scale=scale)
+        om.backward(dom)
+        torch.cuda.synchronize()
+        dk_passes.append(kk.grad.detach().clone())
+    assert torch.equal(dk_passes[0], dk_passes[1]), "Mamba2 gva=24 dK non-deterministic"
+    rqm, rkm, rvm, rgm, rbm = [t.cpu().to(torch.float64).requires_grad_(True) for t in (qm, km, vm, gm, bm)]
+    rom, _ = fp64_mamba2_reference(q=rqm, k=rkm, v=rvm, g=rgm, beta=rbm, d_skip=None, z_gate=None, scale=scale)
+    rom.backward(dom.cpu().to(torch.float64))
+    _assert_oracle_close("Mamba2.gva24.dK", dk_passes[0], rkm.grad, 0.008)
+
+    # GDP nh=2, gva=24 > 20
+    qp = (torch.randn(1, 19, 1, 128, device=device) * 0.25).to(torch.bfloat16)
+    kp = (torch.randn(1, 38, 1, 128, device=device) * 0.25).to(torch.bfloat16)
+    vp = (torch.randn(1, 38, hv_hi, 128, device=device) * 0.25).to(torch.bfloat16)
+    gp = -torch.rand(1, 19, hv_hi, device=device, dtype=torch.float32) * 0.25 - 0.02
+    bp = torch.rand(1, 38, hv_hi, device=device, dtype=torch.float32) * 0.6 + 0.1
+    dop = (torch.randn(1, 19, hv_hi, 128, device=device) * 0.25).to(torch.bfloat16)
+    dkp_passes = []
+    for _ in range(2):
+        qq, kk, vv, gg, bb = [t.clone().requires_grad_(True) for t in (qp, kp, vp, gp, bp)]
+        op, _ = chunk_gdp(qq, kk, vv, gg, bb, householder_steps=2, scale=scale, use_qk_l2norm_in_kernel=True)
+        op.backward(dop)
+        torch.cuda.synchronize()
+        dkp_passes.append(kk.grad.detach().clone())
+    assert torch.equal(dkp_passes[0], dkp_passes[1]), "GDP gva=24 dK non-deterministic"
+    rqp, rkp, rvp, rgp, rbp = [t.cpu().to(torch.float64).requires_grad_(True) for t in (qp, kp, vp, gp, bp)]
+    rop, _ = fp64_gdp_reference(q=rqp, k=rkp, v=rvp, g=rgp, beta=rbp, householder_steps=2, scale=scale, use_qk_l2norm=True)
+    rop.backward(dop.cpu().to(torch.float64))
+    _assert_oracle_close("GDP.gva24.dK", dkp_passes[0], rkp.grad, 0.008)
+
+    # 3. Mamba-2 padded varlen (cu_seqlens = [0, 16, 28] inside 36-token buffer) with d_skip:
+    #    garbage in unused suffix [28:36) MUST NOT contaminate dd_skip!
+    q_pad = (torch.randn(1, 36, 1, 64, device=device) * 0.2).to(torch.bfloat16)
+    k_pad = (torch.randn(1, 36, 1, 64, device=device) * 0.2).to(torch.bfloat16)
+    v_pad = (torch.randn(1, 36, 2, 64, device=device) * 0.2).to(torch.bfloat16)
+    g_pad = -torch.rand(1, 36, 2, device=device, dtype=torch.float32) * 0.2 - 0.02
+    b_pad = torch.rand(1, 36, 2, device=device, dtype=torch.float32) * 0.5 + 0.1
+    d_pad = torch.randn(2, device=device, dtype=torch.float32) * 0.2
+    do_pad = (torch.randn(1, 36, 2, 64, device=device) * 0.2).to(torch.bfloat16)
+    # Poison unused suffix [28:36) with huge values!
+    v_pad[:, 28:].fill_(50.0)
+    do_pad[:, 28:].fill_(50.0)
+    host_cu = [0, 16, 28]
+    cu = torch.tensor(host_cu, device=device, dtype=torch.int64)
+    dd_t = d_pad.clone().requires_grad_(True)
+    om_p, _ = chunk_mamba2(
+        q_pad, k_pad, v_pad, g_pad, b_pad, d_skip=dd_t,
+        scale=1.0 / 8.0, cu_seqlens=cu, host_cu_seqlens=host_cu,
+    )
+    om_p.backward(do_pad)
+    torch.cuda.synchronize()
+    expected_dd = (do_pad[0, 0:28].float() * v_pad[0, 0:28].float()).sum(dim=(0, 2))
+    _assert_oracle_close("Mamba2.varlen_padded.dD", dd_t.grad, expected_dd.cpu().to(torch.float64), 0.01)

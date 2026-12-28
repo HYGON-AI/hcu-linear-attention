@@ -28,6 +28,12 @@ int launch_decode_paged(
     float eff_scale,
     hipStream_t stream);
 
+// General T_q in [1..16] zero-LDS, zero-workspace GDN recurrent & TARGET_VERIFY
+// (linear MTP chain + EAGLE tree, mixed FP32/BF16 states, K-first & V-first).
+HcuLaStatus launch_recurrent_verify(
+    const HcuLaRecurrentParams* params,
+    hipStream_t stream);
+
 // Standalone Q/K L2 normalization forward (D=128 BF16).
 // `q_row_stride_elems == 0` / `k_row_stride_elems == 0` denote contiguous `num_query_heads * 128`.
 // `q_rstd_ptr` and `k_rstd_ptr` are optional (may be null).

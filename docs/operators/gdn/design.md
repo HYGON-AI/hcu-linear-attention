@@ -5,8 +5,8 @@
 Given dense or packed-varlen BF16 sequences $Q, K \in \mathbb{BF16}^{T \times H_q \times 128}$ (with optional fused FP32 L2-normalization $\hat{x} = x / \sqrt{\|x\|_2^2 + \varepsilon}$ for $\varepsilon \ge 0$), $V, dO \in \mathbb{BF16}^{T \times H_v \times 128}$, raw log-decay $g_{\text{raw}} \in \mathbb{R}^{T \times H_v}$, update rate $\beta \in \mathbb{R}^{T \times H_v}$, and optional dense or paged initial state $H_0 \in \mathbb{R}/\mathbb{BF16}^{S \times H_v \times 128 \times 128}$ (`state_v_first` $\in \{0, 1\}$, `Hv % Hq == 0`, zero-copy strided `mixed_qkv` supported via `hcu_la_fwd_strided_run`):
 
 1. **Forward (Chunk-32)**: Prefix-accumulate $\ell_t = \sum_{u \le t} g_{\text{raw},u}$ and solve $(I + \operatorname{strictLower}(\operatorname{diag}(\beta) K K^T \odot \Gamma)) A = I$ in FP32, export compact causal $S_{qk} = Q K^T$, propagate $H_{\text{next}} = e^{\ell_{\text{last}}} H + K^T V_{\text{new}}$, and emit $O = \text{scale} \cdot (\operatorname{diag}(e^{\ell}) Q H + (Q K^T \odot \Gamma_{\ge}) Y)$ plus optional checkpoints (`A, g, H`, `cp_h0_ptr`, `H_T`).
-2. **Backward (Chunk-32)**: Compute exact reverse-mode gradients $(dQ, dK, dV, d\beta, dg$, optional $dH_0)$ with 3 valid checkpoint modes (`0`-saved recompute, `A+g`-only, or full `A+g+H`) and optional FP32 Q/K L2-norm VJP.
-3. **Recurrent Decode & Super Decode (`T=1`)**: Zero-LDS, zero-workspace dense/paged V-first & K-first Decode (FP32/BF16 states, optional fused raw gating), 4-in-1 Super Decode (`hcu_la_super_decode_run`: strided split + causal `conv1d` update + paged GDN decode + `RMSNormGated`), and standalone pure-DPP `RMSNormGated` (`BF16` & `FP8`).
+2. **Backward (Chunk-32)**: Compute exact reverse-mode gradients $(dQ, dK, dV, d\beta, dg$, optional $dH_0)$ with 3 valid checkpoint modes (`0`-saved recompute, `A+g`-only, or full `A+g+H`) and inlined FP32 Q/K L2-norm VJP inside `bwd_gqa_reduce_dq_dk_gfx938_kernel` (eliminating standalone `qk_l2norm_bwd_kernel` HBM round-trips).
+3. **Recurrent Decode, Speculative `TARGET_VERIFY` & Super Decode**: Zero-LDS, zero-workspace dense/paged V-first & K-first `DECODE` (`T_q=1`) and `TARGET_VERIFY` (`T_q in [1..16]`, linear MTP chains and EAGLE draft trees via `d_parent_token_idx`, `intermediate_states_out`, mixed FP32/BF16 states, optional `SAFE_GATE` / fused gating), 4-in-1 `SuperDecode` (`hcu_la_super_decode_run`: strided split + causal `conv1d` update + paged GDN decode + `RMSNormGated`), and standalone pure-DPP `RMSNormGated` (`BF16` & `FP8`).
 
 ## 2. Kernel Decomposition (`csrc/ops/gdn/gfx936-gfx938/`)
 
@@ -17,9 +17,9 @@ Given dense or packed-varlen BF16 sequences $Q, K \in \mathbb{BF16}^{T \times H_
   - Stage 1: `fwd_ag_qk_gqa1_pair_gfx938_kernel` and `fwd_ag_qk_gfx938_kernel` (`256` threads, `4 CTAs/CU`, optional fused Q/K L2Norm, 0%-conflict `plain16x32`, native `#if defined(__gfx938__)` MLS fast path).
   - Stage 2: `fwd_cp_seed_gfx938_kernel` (`512` threads, `2 CTAs/CU`, calibrated `min_seg=25`) and 3-CTA/CU `H^T`-resident `fwd_chunk_fused_ho[_bv128]_gfx938_kernel` (`BV=64/128`, `<= 21.3 KiB` LDS/CTA).
 - **Backward (`flash_bwd_gfx938.cpp`)**:
-  - 4-stage pipeline: `bwd_ag_qk_kk_gfx938_kernel` -> `bwd_prepare_h[_ht_mls938]_kernel` (3-CTA/CU `H^T` + zero-recompute `WY`) -> `bwd_core_{8wave,ht_mls938}_kernel` (3-CTA/CU `dH^T`, `v_bfi_b32` pure-VALU masks) -> `bwd_gqa_reduce_dq_dk_gfx938_kernel` (+ `bwd_cp_seed_{fwd,dht}_gfx938_kernel` for Auto-CP and optional `qk_l2norm_bwd_kernel`).
-- **Decode, Super Decode & `RMSNormGated` (`flash_fwd_{decode,super_decode,rmsnorm_gated}_gfx938.cpp`)**:
-  - `fwd_decode_[paged_]{vfirst,kfirst}[_bf16]_kernel`, `qk_l2norm_{fwd,bwd}_kernel`, 3-regime `super_decode_*_kernel` (lock-free 1-head low-batch, GQA-2 fused, 2-stage fused), and `rmsnorm_gated_{bf16,quant_fp8}_d128*_kernel`.
+  - 4-stage pipeline: `bwd_ag_qk_kk_gfx938_kernel` -> `bwd_prepare_h[_ht_mls938]_kernel` (3-CTA/CU `H^T` + zero-recompute `WY`) -> `bwd_core_{8wave,ht_mls938}_kernel` (3-CTA/CU `dH^T`, `v_bfi_b32` pure-VALU masks) -> `bwd_gqa_reduce_dq_dk_gfx938_kernel` (with inlined Q/K L2Norm VJP, `+ bwd_cp_seed_{fwd,dht}_gfx938_kernel` for Auto-CP).
+- **Decode, `TARGET_VERIFY`, Super Decode & `RMSNormGated` (`flash_fwd_{decode,verify,super_decode,rmsnorm_gated}_gfx938.cpp`)**:
+  - `fwd_decode_[paged_]{vfirst,kfirst}[_bf16]_kernel`, `gdn_verify_{vfirst,kfirst}_*` (`6` kernels, `0 B` WS/LDS, MTP chain & EAGLE tree, mixed FP32/BF16, `SAFE_GATE`), `qk_l2norm_{fwd,bwd}_kernel`, 3-regime `super_decode_*_kernel` (lock-free 1-head low-batch, GQA-2 fused, 2-stage fused), and `rmsnorm_gated_{bf16,quant_fp8}_d128*_kernel`.
 
 ## 3. LDS, Register & ISA Envelope (`gfx936` vs `gfx938`)
 

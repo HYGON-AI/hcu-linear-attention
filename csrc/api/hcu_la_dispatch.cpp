@@ -6,7 +6,10 @@
 #include "common/host_validate.h"
 #if !defined(HCU_LA_HOST_STUB)
 #include "ops/gdn/gdn_dispatch.h"
+#include "ops/gdn2/gdn2_dispatch.h"
+#include "ops/gdp/gdp_dispatch.h"
 #include "ops/kda/kda_dispatch.h"
+#include "ops/mamba2/mamba2_dispatch.h"
 #endif
 
 namespace {
@@ -61,6 +64,15 @@ size_t hcu_la_fwd_workspace_bytes(const HcuLaFwdParams* params) {
     if (params->variant == HCU_LA_VARIANT_KDA) {
         return hcu_la::ops::kda::fwd_workspace_bytes(params);
     }
+    if (params->variant == HCU_LA_VARIANT_MAMBA2) {
+        return hcu_la::ops::mamba2::fwd_workspace_bytes(params);
+    }
+    if (params->variant == HCU_LA_VARIANT_GDP) {
+        return hcu_la::ops::gdp::fwd_workspace_bytes(params);
+    }
+    if (params->variant == HCU_LA_VARIANT_GDN2) {
+        return hcu_la::ops::gdn2::fwd_workspace_bytes(params);
+    }
 #endif
     return hcu_la::common::compute_fwd_workspace_bytes(params);
 }
@@ -108,10 +120,18 @@ HcuLaStatus hcu_la_fwd_run(const HcuLaFwdParams* params, hipStream_t stream) {
     if (params->variant == HCU_LA_VARIANT_KDA) {
         return hcu_la::ops::kda::fwd_run(params, stream);
     }
+    if (params->variant == HCU_LA_VARIANT_MAMBA2) {
+        return hcu_la::ops::mamba2::fwd_run(params, stream);
+    }
+    if (params->variant == HCU_LA_VARIANT_GDP) {
+        return hcu_la::ops::gdp::fwd_run(params, stream);
+    }
+    if (params->variant == HCU_LA_VARIANT_GDN2) {
+        return hcu_la::ops::gdn2::fwd_run(params, stream);
+    }
 #else
     (void)stream;
 #endif
-    // Mamba-2 / GDP / GDN-2 are reserved (unimplemented on gfx936/gfx938).
     return HCU_LA_STATUS_UNSUPPORTED;
 }
 
@@ -136,6 +156,15 @@ HcuLaStatus hcu_la_fwd_strided_run(
     }
     if (params->variant == HCU_LA_VARIANT_KDA) {
         return hcu_la::ops::kda::fwd_run(params, stream);
+    }
+    if (params->variant == HCU_LA_VARIANT_MAMBA2) {
+        return hcu_la::ops::mamba2::fwd_run(params, stream);
+    }
+    if (params->variant == HCU_LA_VARIANT_GDP) {
+        return hcu_la::ops::gdp::fwd_run(params, stream);
+    }
+    if (params->variant == HCU_LA_VARIANT_GDN2) {
+        return hcu_la::ops::gdn2::fwd_run(params, stream);
     }
 #else
     (void)stream;
@@ -171,6 +200,15 @@ size_t hcu_la_bwd_workspace_bytes(const HcuLaBwdParams* params) {
     if (params->variant == HCU_LA_VARIANT_KDA) {
         return hcu_la::ops::kda::bwd_workspace_bytes(params);
     }
+    if (params->variant == HCU_LA_VARIANT_MAMBA2) {
+        return hcu_la::ops::mamba2::bwd_workspace_bytes(params);
+    }
+    if (params->variant == HCU_LA_VARIANT_GDP) {
+        return hcu_la::ops::gdp::bwd_workspace_bytes(params);
+    }
+    if (params->variant == HCU_LA_VARIANT_GDN2) {
+        return hcu_la::ops::gdn2::bwd_workspace_bytes(params);
+    }
 #endif
     return hcu_la::common::compute_bwd_workspace_bytes(params);
 }
@@ -202,6 +240,15 @@ HcuLaStatus hcu_la_bwd_run(const HcuLaBwdParams* params, hipStream_t stream) {
     }
     if (params->variant == HCU_LA_VARIANT_KDA) {
         return hcu_la::ops::kda::bwd_run(params, stream);
+    }
+    if (params->variant == HCU_LA_VARIANT_MAMBA2) {
+        return hcu_la::ops::mamba2::bwd_run(params, stream);
+    }
+    if (params->variant == HCU_LA_VARIANT_GDP) {
+        return hcu_la::ops::gdp::bwd_run(params, stream);
+    }
+    if (params->variant == HCU_LA_VARIANT_GDN2) {
+        return hcu_la::ops::gdn2::bwd_run(params, stream);
     }
 #else
     (void)stream;
@@ -241,6 +288,15 @@ HcuLaStatus hcu_la_recurrent_run(const HcuLaRecurrentParams* params, hipStream_t
     }
     if (params->variant == HCU_LA_VARIANT_KDA) {
         return hcu_la::ops::kda::recurrent_run(params, stream);
+    }
+    if (params->variant == HCU_LA_VARIANT_MAMBA2) {
+        return hcu_la::ops::mamba2::recurrent_run(params, stream);
+    }
+    if (params->variant == HCU_LA_VARIANT_GDP) {
+        return hcu_la::ops::gdp::recurrent_run(params, stream);
+    }
+    if (params->variant == HCU_LA_VARIANT_GDN2) {
+        return hcu_la::ops::gdn2::recurrent_run(params, stream);
     }
 #else
     (void)stream;
@@ -283,6 +339,9 @@ HcuLaStatus hcu_la_super_decode_run(const HcuLaSuperDecodeParams* params, hipStr
 #if !defined(HCU_LA_HOST_STUB)
     if (params->variant == HCU_LA_VARIANT_GDN) {
         return hcu_la::ops::gdn::super_decode_run(params, stream);
+    }
+    if (params->variant == HCU_LA_VARIANT_KDA) {
+        return hcu_la::ops::kda::super_decode_run(params, stream);
     }
 #else
     (void)stream;

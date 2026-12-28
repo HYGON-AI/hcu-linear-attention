@@ -5,6 +5,7 @@
 
 add_host_tu("kda_dispatch"    "${PROJECT_CSRC}/ops/kda/kda_dispatch.cpp")
 
-add_hip_tu("kda_fwd_gfx938"   "${PROJECT_CSRC}/ops/kda/gfx936-gfx938/kda_fwd_gfx938.cpp")
-add_hip_tu("kda_bwd_gfx938"   "${PROJECT_CSRC}/ops/kda/gfx936-gfx938/kda_bwd_gfx938.cpp")
-add_hip_tu("kda_infer_gfx938" "${PROJECT_CSRC}/ops/kda/gfx936-gfx938/kda_infer_gfx938.cpp")
+add_hip_tu("kda_fwd_gfx938"          "${PROJECT_CSRC}/ops/kda/gfx936-gfx938/kda_fwd_gfx938.cpp")
+add_hip_tu("kda_bwd_gfx938"          "${PROJECT_CSRC}/ops/kda/gfx936-gfx938/kda_bwd_gfx938.cpp")
+add_hip_tu("kda_infer_gfx938"        "${PROJECT_CSRC}/ops/kda/gfx936-gfx938/kda_infer_gfx938.cpp")
+add_hip_tu("kda_super_decode_gfx938" "${PROJECT_CSRC}/ops/kda/gfx936-gfx938/kda_super_decode_gfx938.cpp")

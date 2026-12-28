@@ -619,9 +619,12 @@ def audit_build_dir(
                     f"[ISA-MMAC-DIVERGENT] {name}: v_mmac_* sunken under divergent s_and_saveexec_b64 "
                     f"(missing convergent asm barrier) {info['mmac_divergent_hits'][:2]}"
                 )
-            if info["atomic_hits"] and (asm_path.name.startswith("kda_") or "kda_" in name.lower()):
+            if info["atomic_hits"] and (
+                asm_path.name.startswith(("kda_", "mamba2_", "gdp_", "gdn2_"))
+                or any(p in name.lower() for p in ("kda_", "mamba2_", "gdp_", "gdn2_"))
+            ):
                 failures.append(
-                    f"[ISA-ATOMIC] {name}: forbidden global/buffer/flat atomic in KDA kernel {info['atomic_hits'][:2]}"
+                    f"[ISA-ATOMIC] {name}: forbidden global/buffer/flat atomic in operator kernel {info['atomic_hits'][:2]}"
                 )
 
             # Hard Gate 3: LDS ceiling & 24 KiB justification flag
@@ -648,10 +651,10 @@ def audit_build_dir(
                 ("fwd_decode" in low_name)
                 or ("qk_l2norm" in low_name)
                 or ("rmsnorm_gated" in low_name and not is_quant_fp8)
-                or (asm_path.name == "kda_infer_gfx938.asm")
+                or asm_path.name.endswith("_infer_gfx938.asm")
                 or ("kda_decode" in low_name)
                 or ("kda_verify" in low_name)
-                or ("kda_recurrent" in low_name)
+                or ("_recurrent" in low_name)
             )
             if is_zero_lds_family and lds != 0:
                 failures.append(

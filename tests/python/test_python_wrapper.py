@@ -366,6 +366,35 @@ class TestUnifiedPythonWrapperContracts(unittest.TestCase):
             p3, _ = fake.sdec_calls[-1]
             self.assertTrue(bool(p3.flags & int(HcuLaSuperDecodeFlags.SKIP_CONV)))
 
+            # KDA 4-in-1 SuperDecode contract: channel-wise a [B, Hv*128] & dt_bias [Hv*128]
+            qkvzba_kda = torch.zeros((B, conv_dim + Hv * 128 + Hv + Hv * 128), dtype=torch.bfloat16)
+            dt_bias_kda = torch.zeros((Hv, 128), dtype=torch.bfloat16)
+            adapter_kda = hcu_linear_attn.HybridLinearAttnAdapter("kda", state_v_first=True)
+            out_kda = adapter_kda.super_decode(
+                qkvzba=qkvzba_kda,
+                conv_state=conv_state_cf,
+                conv_weight=conv_w.squeeze(1),
+                conv_bias=conv_b,
+                ssm_states=pool,
+                a_log=a_log,
+                dt_bias=dt_bias_kda,
+                norm_weight=norm_w,
+                cache_indices=idx,
+                stream=0x4444,
+            )
+            pk, sk = fake.sdec_calls[-1]
+            self.assertEqual(tuple(out_kda.shape), (B, Hv, 128))
+            self.assertEqual(pk.variant, int(HcuLaVariant.KDA))
+            self.assertEqual(pk.a_row_stride_elems, qkvzba_kda.shape[1])
+            self.assertEqual(sk, 0x4444)
+            with self.assertRaises(ValueError):
+                adapter_kda.super_decode(
+                    qkvzba=qkvzba_kda,
+                    ssm_states=pool,
+                    a_log=a_log,
+                    dt_bias=dt_bias,
+                )
+
             # Reject K-first MambaPool
             kfirst_pool = hcu_linear_attn.MambaPool.allocate(
                 num_slots=4, num_value_heads=Hv, dtype=torch.bfloat16, state_v_first=False

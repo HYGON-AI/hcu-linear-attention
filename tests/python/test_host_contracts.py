@@ -158,10 +158,16 @@ class HcuGfx938HostContractsTest(unittest.TestCase):
         ):
             self.assertTrue((REPO_ROOT / rel).is_file(), f"missing KDA scaffold file {rel}")
         for op in ("mamba2", "gdp", "gdn2"):
-            self.assertTrue(
-                (REPO_ROOT / "csrc" / "ops" / op / "gfx936-gfx938" / ".gitkeep").is_file(),
-                f"missing reserved placeholder csrc/ops/{op}/gfx936-gfx938/.gitkeep",
-            )
+            for rel in (
+                f"csrc/ops/{op}/{op}_dispatch.h",
+                f"csrc/ops/{op}/{op}_dispatch.cpp",
+                f"csrc/ops/{op}/sources.cmake",
+                f"csrc/ops/{op}/gfx936-gfx938/{op}_common_gfx938.h",
+                f"csrc/ops/{op}/gfx936-gfx938/{op}_fwd_gfx938.cpp",
+                f"csrc/ops/{op}/gfx936-gfx938/{op}_bwd_gfx938.cpp",
+                f"csrc/ops/{op}/gfx936-gfx938/{op}_infer_gfx938.cpp",
+            ):
+                self.assertTrue((REPO_ROOT / rel).is_file(), f"missing {op} implementation file {rel}")
 
 
 if __name__ == "__main__":

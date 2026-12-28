@@ -327,10 +327,18 @@ void test_unified_gdn_extensions_host() {
     sup_skip.conv_weight_ptr = nullptr;
     assert(hcu_la_super_decode_validate(&sup_skip) == HCU_LA_STATUS_SUCCESS);
 
-    // Non-GDN variant returns UNSUPPORTED
+    // KDA variant succeeds with channel-wise a_row_stride_elems >= hv * 128 and rejects hv-only stride
     HcuLaSuperDecodeParams sup_kda = sup;
     sup_kda.variant = HCU_LA_VARIANT_KDA;
-    assert(hcu_la_super_decode_validate(&sup_kda) == HCU_LA_STATUS_UNSUPPORTED);
+    assert(hcu_la_super_decode_validate(&sup_kda) == HCU_LA_STATUS_SUCCESS);
+    HcuLaSuperDecodeParams sup_kda_narrow = sup_kda;
+    sup_kda_narrow.a_row_stride_elems = hv;
+    assert(hcu_la_super_decode_validate(&sup_kda_narrow) == HCU_LA_STATUS_INVALID_VALUE);
+
+    // Non-GDN/KDA variant returns UNSUPPORTED
+    HcuLaSuperDecodeParams sup_m2 = sup;
+    sup_m2.variant = HCU_LA_VARIANT_MAMBA2;
+    assert(hcu_la_super_decode_validate(&sup_m2) == HCU_LA_STATUS_UNSUPPORTED);
 
     // Unsupported conv_width (5 -> UNSUPPORTED, 0 -> INVALID_VALUE) and overlapping out_ptr -> INVALID_VALUE
     HcuLaSuperDecodeParams sup_bad_w = sup;

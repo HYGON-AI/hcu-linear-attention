@@ -2074,20 +2074,29 @@ def _prep_sdec_2d_or_3d_bf16(t: Tensor, name: str, bsz: int, heads: int) -> Tupl
     raise ValueError(f"{name} must be 2D or 3D, got {tuple(t.shape)}")
 
 
-def _prep_sdec_ab(t: Tensor, name: str, bsz: int, hv: int) -> Tuple[Tensor, int, bool]:
+def _prep_sdec_ab(
+    t: Tensor, name: str, bsz: int, width: int, *, allow_3d_hv_128: bool = False
+) -> Tuple[Tensor, int, bool]:
     if t.dtype == torch.bfloat16:
         is_f32 = False
     elif t.dtype == torch.float32:
         is_f32 = True
     else:
         raise TypeError(f"{name} must be BF16 or FP32, got {t.dtype}")
-    if t.ndim == 3 and int(t.shape[1]) == 1:
+    if t.ndim == 3 and int(t.shape[1]) == 1 and int(t.shape[2]) == width:
         t = t[:, 0, :]
-    if t.ndim != 2 or int(t.shape[0]) != bsz or int(t.shape[1]) != hv:
-        raise ValueError(f"{name} expected [{bsz}, {hv}], got {tuple(t.shape)}")
+    elif allow_3d_hv_128 and t.ndim == 3:
+        hv = width // 128
+        if int(t.shape[0]) != bsz or int(t.shape[1]) != hv or int(t.shape[2]) != 128:
+            raise ValueError(f"{name} expected [{bsz}, {hv}, 128] or [{bsz}, {width}], got {tuple(t.shape)}")
+        if int(t.stride(2)) == 1 and (hv == 1 or int(t.stride(1)) == 128):
+            return t, int(t.stride(0)), is_f32
+        return t.reshape(bsz, width).contiguous(), width, is_f32
+    if t.ndim != 2 or int(t.shape[0]) != bsz or int(t.shape[1]) != width:
+        raise ValueError(f"{name} expected [{bsz}, {width}], got {tuple(t.shape)}")
     if int(t.stride(1)) == 1:
         return t, int(t.stride(0)), is_f32
-    return t.contiguous(), hv, is_f32
+    return t.contiguous(), width, is_f32
 
 
 def _prep_sdec_cache_indices(cache_indices: Optional[Tensor], bsz: int) -> Tuple[Optional[Tensor], bool]:
@@ -2175,11 +2184,15 @@ def super_decode(
     else:
         raise TypeError(f"ssm_states must be BF16 or FP32, got {pool_tensor.dtype}")
 
+    is_kda = resolved_var == HcuLaVariant.KDA
+    a_width = (hv * 128) if is_kda else hv
+    ba_width = hv + a_width
+
     if qkvzba is not None:
         if qkvzba.ndim != 2:
             raise ValueError(f"qkvzba expected 2D [B, D], got {tuple(qkvzba.shape)}")
         bsz = int(qkvzba.shape[0])
-        rem = int(qkvzba.shape[1]) - 2 * hv * 128 - 2 * hv
+        rem = int(qkvzba.shape[1]) - 2 * hv * 128 - ba_width
         if rem <= 0 or (rem % 256) != 0:
             raise ValueError(
                 f"Cannot infer num_q_heads from qkvzba shape {tuple(qkvzba.shape)} and Hv={hv}"
@@ -2196,7 +2209,7 @@ def super_decode(
         v_t = qkvzba[:, 2 * q_dim : 2 * q_dim + v_dim]
         z_t: Optional[Tensor] = qkvzba[:, 2 * q_dim + v_dim : 2 * q_dim + 2 * v_dim]
         b_t = qkvzba[:, 2 * q_dim + 2 * v_dim : 2 * q_dim + 2 * v_dim + hv]
-        a_t = qkvzba[:, 2 * q_dim + 2 * v_dim + hv : 2 * q_dim + 2 * v_dim + 2 * hv]
+        a_t = qkvzba[:, 2 * q_dim + 2 * v_dim + hv : 2 * q_dim + 2 * v_dim + ba_width]
     elif mixed_qkvz is not None:
         if mixed_qkvz.ndim != 2:
             raise ValueError(f"mixed_qkvz expected 2D, got {tuple(mixed_qkvz.shape)}")
@@ -2218,12 +2231,12 @@ def super_decode(
         v_t = mixed_qkvz[:, 2 * q_dim : 2 * q_dim + v_dim]
         z_t = mixed_qkvz[:, 2 * q_dim + v_dim : 2 * q_dim + 2 * v_dim]
         if mixed_ba is not None:
-            if mixed_ba.ndim != 2 or int(mixed_ba.shape[0]) != bsz or int(mixed_ba.shape[1]) != 2 * hv:
+            if mixed_ba.ndim != 2 or int(mixed_ba.shape[0]) != bsz or int(mixed_ba.shape[1]) != ba_width:
                 raise ValueError(
-                    f"mixed_ba expected [{bsz}, {2 * hv}], got {tuple(mixed_ba.shape)}"
+                    f"mixed_ba expected [{bsz}, {ba_width}], got {tuple(mixed_ba.shape)}"
                 )
             b_t = mixed_ba[:, :hv]
-            a_t = mixed_ba[:, hv : 2 * hv]
+            a_t = mixed_ba[:, hv : ba_width]
         else:
             if a is None or b is None:
                 raise ValueError("Must pass mixed_ba or both a and b with mixed_qkvz")
@@ -2249,12 +2262,12 @@ def super_decode(
         v_t = mixed_qkv[:, 2 * q_dim : 2 * q_dim + v_dim]
         z_t = z
         if mixed_ba is not None:
-            if mixed_ba.ndim != 2 or int(mixed_ba.shape[0]) != bsz or int(mixed_ba.shape[1]) != 2 * hv:
+            if mixed_ba.ndim != 2 or int(mixed_ba.shape[0]) != bsz or int(mixed_ba.shape[1]) != ba_width:
                 raise ValueError(
-                    f"mixed_ba expected [{bsz}, {2 * hv}], got {tuple(mixed_ba.shape)}"
+                    f"mixed_ba expected [{bsz}, {ba_width}], got {tuple(mixed_ba.shape)}"
                 )
             b_t = mixed_ba[:, :hv]
-            a_t = mixed_ba[:, hv : 2 * hv]
+            a_t = mixed_ba[:, hv : ba_width]
         else:
             if a is None or b is None:
                 raise ValueError("Must pass mixed_ba or both a and b")
@@ -2290,12 +2303,13 @@ def super_decode(
     else:
         z_rs, z_ptr = 0, 0
 
-    a_in, a_rs, a_is_f32 = _prep_sdec_ab(a_t, "a", bsz, hv)
+    a_in, a_rs, a_is_f32 = _prep_sdec_ab(a_t, "a", bsz, a_width, allow_3d_hv_128=is_kda)
     b_in, b_rs, b_is_f32 = _prep_sdec_ab(b_t, "b", bsz, hv)
     if a_is_f32 != b_is_f32:
-        a_in = a_in.to(torch.float32).contiguous()
+        a_in = a_in.reshape(bsz, a_width).to(torch.float32).contiguous()
         b_in = b_in.to(torch.float32).contiguous()
-        a_rs = b_rs = hv
+        a_rs = a_width
+        b_rs = hv
         a_is_f32 = True
 
     if a_log.numel() != hv:
@@ -2305,8 +2319,8 @@ def super_decode(
         if (a_log.dtype == torch.float32 and a_log.is_contiguous())
         else a_log.to(torch.float32).contiguous()
     )
-    if dt_bias.numel() != hv:
-        raise ValueError(f"dt_bias expected {hv} elements, got shape {tuple(dt_bias.shape)}")
+    if dt_bias.numel() != a_width:
+        raise ValueError(f"dt_bias expected {a_width} elements, got shape {tuple(dt_bias.shape)}")
     if dt_bias.dtype == torch.float32:
         dt_is_f32 = True
         dt_in = dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()
