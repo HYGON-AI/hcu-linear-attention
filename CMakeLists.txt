@@ -34,6 +34,12 @@ if (HCU_LA_HOST_ONLY)
     )
     target_compile_definitions(hcu_linear_attn PRIVATE HCU_LA_HOST_STUB=1)
     target_compile_options(hcu_linear_attn PRIVATE -Wall -Wextra -Wdouble-promotion -Werror -fPIC)
+    if (NOT APPLE)
+        set(HOST_VERSION_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/hcu_linear_attn_host.lds")
+        file(WRITE "${HOST_VERSION_SCRIPT}" "{\n  global:\n    hcu_la_*;\n  local:\n    *;\n};\n")
+        target_link_options(hcu_linear_attn PRIVATE "-Wl,--version-script,${HOST_VERSION_SCRIPT}")
+        set_target_properties(hcu_linear_attn PROPERTIES LINK_DEPENDS "${HOST_VERSION_SCRIPT}")
+    endif()
 
     if (HCU_LA_BUILD_TESTS)
         add_executable(test_hcu_la_c11_header "${PROJECT_ROOT}/tests/cpp/test_hcu_la_c11_header.c")
@@ -120,7 +126,8 @@ message(STATUS "HIP Clang++: ${HIP_CLANG_COMPILER} (GFX_VERSION=gfx${GFX_VERSION
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 set(ROCM_INC "${ROCM_PATH}/include")
-set(GFX938_LLVM_EXTRA_FLAGS "")
+set(HCU_LA_EXTRA_HIP_FLAGS "" CACHE STRING "Optional extra HIP compiler flags")
+set(GFX938_LLVM_EXTRA_FLAGS ${HCU_LA_EXTRA_HIP_FLAGS})
 if (DEFINED HCU_LA_DEVICE_LIB_PATH AND NOT "${HCU_LA_DEVICE_LIB_PATH}" STREQUAL "")
     list(APPEND GFX938_LLVM_EXTRA_FLAGS "--rocm-device-lib-path=${HCU_LA_DEVICE_LIB_PATH}")
 endif()
@@ -248,17 +255,23 @@ add_host_tu("gdn_dispatch"     "${PROJECT_CSRC}/ops/gdn/gdn_dispatch.cpp")
 # gfx936 / gfx938 GDN device TUs
 add_hip_tu("flash_gfx938_api"               "${PROJECT_CSRC}/ops/gdn/gfx936-gfx938/flash_gfx938_api.cpp")
 add_hip_tu("flash_fwd_decode_gfx938"        "${PROJECT_CSRC}/ops/gdn/gfx936-gfx938/flash_fwd_decode_gfx938.cpp")
+add_hip_tu("flash_fwd_verify_gfx938"        "${PROJECT_CSRC}/ops/gdn/gfx936-gfx938/flash_fwd_verify_gfx938.cpp")
 add_hip_tu("flash_fwd_super_decode_gfx938"  "${PROJECT_CSRC}/ops/gdn/gfx936-gfx938/flash_fwd_super_decode_gfx938.cpp")
 add_hip_tu("flash_fwd_rmsnorm_gated_gfx938" "${PROJECT_CSRC}/ops/gdn/gfx936-gfx938/flash_fwd_rmsnorm_gated_gfx938.cpp")
 add_hip_tu("flash_fwd_ag_gfx938"            "${PROJECT_CSRC}/ops/gdn/gfx936-gfx938/flash_fwd_ag_gfx938.cpp")
 add_hip_tu("flash_fwd_chunk_gfx938"         "${PROJECT_CSRC}/ops/gdn/gfx936-gfx938/flash_fwd_chunk_gfx938.cpp")
 add_hip_tu("flash_bwd_gfx938"               "${PROJECT_CSRC}/ops/gdn/gfx936-gfx938/flash_bwd_gfx938.cpp")
 
-# gfx936 / gfx938 KDA dispatch + modular device TUs
+# gfx936 / gfx938 KDA, Mamba-2, GDP, and GDN-2 dispatch + modular device TUs
 include("${PROJECT_CSRC}/ops/kda/sources.cmake")
+include("${PROJECT_CSRC}/ops/mamba2/sources.cmake")
+include("${PROJECT_CSRC}/ops/gdp/sources.cmake")
+include("${PROJECT_CSRC}/ops/gdn2/sources.cmake")
 
 set(STATIC_LIB "${CMAKE_CURRENT_BINARY_DIR}/libhcu_linear_attn.a")
 set(SHARED_LIB "${CMAKE_CURRENT_BINARY_DIR}/libhcu_linear_attn.so")
+set(VERSION_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/hcu_linear_attn.lds")
+file(WRITE "${VERSION_SCRIPT}" "{\n  global:\n    hcu_la_*;\n  local:\n    *;\n};\n")
 
 get_filename_component(_HIP_CLANG_BIN_DIR "${HIP_CLANG_COMPILER}" DIRECTORY)
 if (EXISTS "${_HIP_CLANG_BIN_DIR}/llvm-ar")
@@ -285,8 +298,10 @@ add_custom_command(
     OUTPUT "${SHARED_LIB}"
     COMMAND "${HIP_CLANG_COMPILER}" --no-default-config --hip-link -shared -fPIC
             "--rocm-path=${ROCM_PATH}" "--offload-arch=gfx${GFX_VERSION}"
-            ${KERNEL_OBJECTS} "-L${ROCM_PATH}/lib" "-Wl,-rpath,${ROCM_PATH}/lib" -o "${SHARED_LIB}"
-    DEPENDS ${KERNEL_OBJECTS} ${ASM_OUTPUTS}
+            ${KERNEL_OBJECTS} "-L${ROCM_PATH}/lib" "-Wl,-rpath,${ROCM_PATH}/lib"
+            "-Wl,--version-script,${VERSION_SCRIPT}"
+            -o "${SHARED_LIB}"
+    DEPENDS ${KERNEL_OBJECTS} ${ASM_OUTPUTS} "${VERSION_SCRIPT}"
     COMMENT "Linking libhcu_linear_attn.so"
     VERBATIM
 )

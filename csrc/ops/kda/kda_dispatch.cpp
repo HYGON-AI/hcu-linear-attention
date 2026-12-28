@@ -7,6 +7,7 @@
 #include "ops/kda/gfx936-gfx938/kda_common_gfx938.h"
 #include "ops/kda/gfx936-gfx938/kda_fwd_gfx938.h"
 #include "ops/kda/gfx936-gfx938/kda_infer_gfx938.h"
+#include "ops/kda/gfx936-gfx938/kda_super_decode_gfx938.h"
 
 namespace hcu_la::ops::kda {
 namespace {
@@ -264,6 +265,10 @@ HcuLaStatus recurrent_run(const HcuLaRecurrentParams* params, hipStream_t stream
     kp.intermediate_states_out_ptr = params->intermediate_states_out_ptr;
 
     return launch_kda_recurrent(kp, stream);
+}
+
+HcuLaStatus super_decode_run(const HcuLaSuperDecodeParams* params, hipStream_t stream) {
+    return launch_kda_super_decode(params, stream);
 }
 
 }  // namespace hcu_la::ops::kda

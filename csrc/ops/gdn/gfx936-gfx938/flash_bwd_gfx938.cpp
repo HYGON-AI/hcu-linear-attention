@@ -677,12 +677,17 @@ void bwd_zero_varlen_padded_rows_kernel(
 
 // Deterministic fixed-order GQA reduction: sum hv in [hq*gqa, (hq+1)*gqa) -> dq_out, dk_out.
 // Vectorized 4-token/CTA (1 wave/token, 32 lanes dQ + 32 lanes dK, 4 BF16 = 8B/thread, 0 flat_*).
+template <bool FuseL2NormVjp = false>
 __global__ __launch_bounds__(256, 4)
 void bwd_gqa_reduce_dq_dk_gfx938_kernel(
     const std::uint16_t* __restrict__ dq_exp,
     const std::uint16_t* __restrict__ dk_exp,
     std::uint16_t* __restrict__ dq_out,
     std::uint16_t* __restrict__ dk_out,
+    const std::uint16_t* __restrict__ q_norm,
+    const std::uint16_t* __restrict__ k_norm,
+    const float* __restrict__ q_rstd,
+    const float* __restrict__ k_rstd,
     std::int64_t total_tokens,
     int nqh,
     int nvh) {
@@ -715,9 +720,29 @@ void bwd_gqa_reduce_dq_dk_gfx938_kernel(
         a2 += prim::bf16_to_f32(vb[2]);
         a3 += prim::bf16_to_f32(vb[3]);
     }
+    const std::int64_t qk_vec = tok * static_cast<std::int64_t>(nqh) + static_cast<std::int64_t>(hq);
+    if constexpr (FuseL2NormVjp) {
+        const std::uint16_t* norm_src = is_dk ? k_norm : q_norm;
+        const float* rstd_src = is_dk ? k_rstd : q_rstd;
+        const auto* gnorm = (const __attribute__((address_space(1))) vec2_uint*)(
+            norm_src + qk_vec * 128LL + d0);
+        const vec2_uint nu = *gnorm;
+        vec4_bf16 nb{};
+        __builtin_memcpy(&nb, &nu, 8u);
+        const float y0 = prim::bf16_to_f32(nb[0]);
+        const float y1 = prim::bf16_to_f32(nb[1]);
+        const float y2 = prim::bf16_to_f32(nb[2]);
+        const float y3 = prim::bf16_to_f32(nb[3]);
+        const float dot = prim::warp_sum_32(
+            fmaf(a0, y0, fmaf(a1, y1, fmaf(a2, y2, a3 * y3))));
+        const float rstd = ((const __attribute__((address_space(1))) float*)rstd_src)[qk_vec];
+        a0 = rstd * fmaf(-y0, dot, a0);
+        a1 = rstd * fmaf(-y1, dot, a1);
+        a2 = rstd * fmaf(-y2, dot, a2);
+        a3 = rstd * fmaf(-y3, dot, a3);
+    }
     const vec4_bf16 out_b = detail::pack_f32x4_bf16(vec4_fp32{a0, a1, a2, a3});
-    std::uint16_t* dst_ptr = dst + (tok * static_cast<std::int64_t>(nqh) +
-                                    static_cast<std::int64_t>(hq)) * 128LL + d0;
+    std::uint16_t* dst_ptr = dst + qk_vec * 128LL + d0;
     if ((reinterpret_cast<std::uintptr_t>(dst_ptr) & 7u) == 0u) {
         vec2_uint out_u{};
         __builtin_memcpy(&out_u, &out_b, 8u);
@@ -8301,22 +8326,38 @@ int launch_bwd(
         if (hipGetLastError() != hipSuccess) return FLASH_QLA_STATUS_HIP_ERROR;
     }
 
-    // 8. Stage 4: Deterministic GQA Reduction (when Hq < Hv; 4 tokens/CTA, 8B/thread)
+    // 8. Stage 4: Deterministic GQA Reduction (when Hq < Hv; 4 tokens/CTA, 8B/thread,
+    //    with inlined FP32 Q/K L2Norm VJP eliminating intermediate BF16 HBM round-trip!)
+    const bool gqa_fused_l2_vjp =
+        (params.num_query_heads != params.num_value_heads) && (use_qk_l2norm != 0);
     if (params.num_query_heads != params.num_value_heads) {
         const dim3 grid_gqa(
             static_cast<unsigned>((total_tokens + 3LL) / 4LL),
             static_cast<unsigned>(params.num_query_heads));
-        hipLaunchKernelGGL(
-            bwd_gqa_reduce_dq_dk_gfx938_kernel, grid_gqa, dim3(256u), 0, stream,
-            ws.dq_exp_buf, ws.dk_exp_buf,
-            static_cast<std::uint16_t*>(eff_dq),
-            static_cast<std::uint16_t*>(eff_dk),
-            total_tokens, params.num_query_heads, params.num_value_heads);
+        if (gqa_fused_l2_vjp) {
+            hipLaunchKernelGGL(
+                (bwd_gqa_reduce_dq_dk_gfx938_kernel<true>), grid_gqa, dim3(256u), 0, stream,
+                ws.dq_exp_buf, ws.dk_exp_buf,
+                static_cast<std::uint16_t*>(params.dq_ptr),
+                static_cast<std::uint16_t*>(params.dk_ptr),
+                static_cast<const std::uint16_t*>(ws.l2_q_norm),
+                static_cast<const std::uint16_t*>(ws.l2_k_norm),
+                ws.l2_q_rstd, ws.l2_k_rstd,
+                total_tokens, params.num_query_heads, params.num_value_heads);
+        } else {
+            hipLaunchKernelGGL(
+                (bwd_gqa_reduce_dq_dk_gfx938_kernel<false>), grid_gqa, dim3(256u), 0, stream,
+                ws.dq_exp_buf, ws.dk_exp_buf,
+                static_cast<std::uint16_t*>(eff_dq),
+                static_cast<std::uint16_t*>(eff_dk),
+                nullptr, nullptr, nullptr, nullptr,
+                total_tokens, params.num_query_heads, params.num_value_heads);
+        }
         if (hipGetLastError() != hipSuccess) return FLASH_QLA_STATUS_HIP_ERROR;
     }
 
-    // 9. Optional Q/K L2Norm backward VJP
-    if (use_qk_l2norm != 0) {
+    // 9. Optional Q/K L2Norm backward VJP (only needed when Hq == Hv; Hq < Hv fused in Stage 4)
+    if (use_qk_l2norm != 0 && !gqa_fused_l2_vjp) {
         const int l2b_st = decode::launch_qk_l2norm_bwd(
             ws.l2_q_norm, ws.l2_k_norm, ws.l2_q_rstd, ws.l2_k_rstd,
             eff_dq, eff_dk, params.dq_ptr, params.dk_ptr,

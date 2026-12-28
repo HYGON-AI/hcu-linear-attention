@@ -31,20 +31,20 @@ This document specifies the unified public C11 ABI (`include/hcu_la_c_api.h`) an
 
 | Interface Layer | Header / Package | Linked Binary Artifact | Target Workloads |
 | --- | --- | --- | --- |
-| **Unified Pure-C11 ABI** | [`include/hcu_la_c_api.h`](../include/hcu_la_c_api.h) | `libhcu_linear_attn.so` / `libhcu_linear_attn.a` | Framework-agnostic training (`FWD`/`BWD`), SGLang inference (`EXTEND`/`DECODE`/`TARGET_VERIFY`), GDN 4-in-1 `SuperDecode`, `RMSNormGated` (`BF16`/`FP8`), and `QK L2Norm` |
-| **Unified Python Package** | `hcu_linear_attn` (`pip` wheel `hcu-linear-attention`) | `libhcu_linear_attn.so` (via `ctypes` + `torch.library.custom_op`) | PyTorch Autograd, `torch.compile` (`FakeTensor`), FLA (`chunk_gated_delta_rule`, `chunk_kda`, `fused_recurrent_*`), SGLang (`MambaPool`, `HybridLinearAttnAdapter`, `super_decode`), HIP Graph |
+| **Unified Pure-C11 ABI** | [`include/hcu_la_c_api.h`](../include/hcu_la_c_api.h) | `libhcu_linear_attn.so` / `libhcu_linear_attn.a` | Framework-agnostic training (`FWD`/`BWD`) & SGLang inference (`EXTEND`/`DECODE`/`TARGET_VERIFY`) across all 5 variants (`GDN`/`KDA`/`Mamba-2`/`GDP`/`GDN-2`), 4-in-1 `SuperDecode` (`GDN` & `KDA`), `RMSNormGated` (`BF16`/`FP8`), and `QK L2Norm` |
+| **Unified Python Package** | `hcu_linear_attn` (`pip` wheel `hcu-linear-attention`) | `libhcu_linear_attn.so` (via `ctypes` + `torch.library.custom_op`) | PyTorch Autograd, `torch.compile` (`FakeTensor`), FLA (`chunk_gated_delta_rule`, `chunk_kda`, `chunk_mamba2`, `chunk_gdp`, `chunk_gdn2`, `fused_recurrent_*`), SGLang (`MambaPool`, `HybridLinearAttnAdapter`, `super_decode`), HIP Graph |
 
 ### `gfx936` / `gfx938` Operator Support Matrix
 
-All implemented kernels operate at chunk size `C = 32` (`HCU_LA_CHUNK_SIZE`) with head dimensions `K = 128, V = 128` and arbitrary Grouped-Value / Grouped-Query ratios (`Hv % Hq == 0`, `1 <= Hv <= 16384`).
+All 5 linear-attention variants are implemented at chunk size `C = 32` (`HCU_LA_CHUNK_SIZE`) with arbitrary Grouped-Value / Grouped-Query ratios (`Hv % Hq == 0`, `1 <= Hv <= 16384`).
 
 | Variant Enum | Head Dims | Chunk `FWD` & Paged `EXTEND` | Chunk `BWD` (`I3` / `FACTORS_ONLY` / `FULL_WITH_H`) | Recurrent `DECODE` (`T_q = 1`) | Recurrent `TARGET_VERIFY` (`T_q in 2..16`) | Fused Extensions |
 | --- | --- | --- | --- | --- | --- | --- |
-| `HCU_LA_VARIANT_GDN` (`1`) | `K=128, V=128` | **Supported** (dense, varlen, paged FP32/BF16 state, `AUTO_CP`, `USE_QK_L2NORM`, zero-copy `hcu_la_fwd_strided_run`) | **Supported** (`dqkv_is_fp32 == 0`: BF16 `dQ, dK, dV`; FP32 `dg, dbeta, dh0`) | **Supported** (`0 B` WS/LDS, dense/paged FP32 or BF16, strided QKV, fused gating) | `HCU_LA_STATUS_UNSUPPORTED` | `hcu_la_super_decode_run` (4-in-1), `hcu_la_rmsnorm_gated_{bf16,quant_fp8}`, `hcu_la_qk_l2norm_{fwd,bwd}` |
-| `HCU_LA_VARIANT_KDA` (`2`) | `K=128, V=128` | **Supported** (`0 B` WS on dense `flags==0` & SGLang fused `EXTEND`; `AUTO_CP`, `L2Norm`, `FUSE_RAW_GATE`, `SAFE_GATE`, `-1` sentinel, `d_has_initial_state`) | **Supported** (`57,344 B/(chunk,Hv)` BFP9 `C32Tape`; `dqkv_is_fp32` `1` [FP32, default] or `0` [BF16]; BF16 `dV`; FP32 `dg, dbeta, dh0`) | **Supported** (`0 B` WS/LDS, K-first & V-first, FP32/BF16/mixed state, strided QKV, fused gating, separate read/write slots) | **Supported** (`0 B` WS/LDS, linear MTP chain & EAGLE tree `d_parent_token_idx`, `intermediate_states_out`) | In-kernel fused Q/K L2Norm & raw gate projection |
-| `HCU_LA_VARIANT_MAMBA2` (`3`) | `K,V in {64,128}` | Host ABI validated; device `run` returns `HCU_LA_STATUS_UNSUPPORTED` | Host ABI validated; device `run` returns `HCU_LA_STATUS_UNSUPPORTED` | Host ABI validated; device `run` returns `HCU_LA_STATUS_UNSUPPORTED` | Host ABI validated; device `run` returns `HCU_LA_STATUS_UNSUPPORTED` | Reserved (`csrc/ops/mamba2/gfx936-gfx938/`) |
-| `HCU_LA_VARIANT_GDP` (`4`) | `K=V=128, n_h in 2..4` | Host ABI validated; device `run` returns `HCU_LA_STATUS_UNSUPPORTED` | Host ABI validated; device `run` returns `HCU_LA_STATUS_UNSUPPORTED` | Host ABI validated; device `run` returns `HCU_LA_STATUS_UNSUPPORTED` | Host ABI validated; device `run` returns `HCU_LA_STATUS_UNSUPPORTED` | Reserved (`csrc/ops/gdp/gfx936-gfx938/`) |
-| `HCU_LA_VARIANT_GDN2` (`5`) | `K=128, V=128` | Host ABI validated; device `run` returns `HCU_LA_STATUS_UNSUPPORTED` | Host ABI validated; device `run` returns `HCU_LA_STATUS_UNSUPPORTED` | Host ABI validated; device `run` returns `HCU_LA_STATUS_UNSUPPORTED` | Host ABI validated; device `run` returns `HCU_LA_STATUS_UNSUPPORTED` | Reserved (`csrc/ops/gdn2/gfx936-gfx938/`) |
+| `HCU_LA_VARIANT_GDN` (`1`) | `K=128, V=128` | **Supported** (dense, varlen, paged FP32/BF16 state, `AUTO_CP`, `USE_QK_L2NORM`, zero-copy `hcu_la_fwd_strided_run`) | **Supported** (`dqkv_is_fp32 == 0`: BF16 `dQ, dK, dV`; FP32 `dg, dbeta, dh0`; inlined Q/K L2Norm VJP) | **Supported** (`0 B` WS/LDS, dense/paged FP32 or BF16, strided QKV, fused gating) | **Supported** (`0 B` WS/LDS, linear MTP chain & EAGLE tree `d_parent_token_idx`, `intermediate_states_out`, mixed FP32/BF16, `SAFE_GATE`) | `hcu_la_super_decode_run` (4-in-1), `hcu_la_rmsnorm_gated_{bf16,quant_fp8}`, `hcu_la_qk_l2norm_{fwd,bwd}` |
+| `HCU_LA_VARIANT_KDA` (`2`) | `K=128, V=128` | **Supported** (`0 B` WS on dense `flags==0` & SGLang fused `EXTEND`; `AUTO_CP`, `L2Norm`, `FUSE_RAW_GATE`, `SAFE_GATE`, `-1` sentinel, `d_has_initial_state`) | **Supported** (`57,344 B/(chunk,Hv)` BFP9 `C32Tape`; inlined pre/post helpers & Split-V; `dqkv_is_fp32` `1` [FP32, default] or `0` [BF16]; BF16 `dV`; FP32 `dg, dbeta, dh0`) | **Supported** (`0 B` WS/LDS, K-first & V-first, FP32/BF16/mixed state, strided QKV, fused gating, separate read/write slots) | **Supported** (`0 B` WS/LDS, linear MTP chain & EAGLE tree `d_parent_token_idx`, `intermediate_states_out`) | `hcu_la_super_decode_run` (4-in-1), in-kernel fused Q/K L2Norm & raw gate projection |
+| `HCU_LA_VARIANT_MAMBA2` (`3`) | `K,V in {64,128}` | **Supported** (`<= 19.5 KiB` LDS; dense/varlen/paged, optional `d_skip` & `z_gate` SiLU fusion) | **Supported** (`<= 21.0 KiB` LDS; all 3 ckpt modes, dense/varlen `dd_skip` & `dz`, `0`-atomic GQA) | **Supported** (`0 B` WS/LDS, all `(K,V) in {64,128}^2`, K/V-first, FP32/BF16) | **Supported** (`0 B` WS/LDS, MTP chain & EAGLE tree, `intermediate_states_out`) | Fused `d_skip` + `z_gate` SiLU |
+| `HCU_LA_VARIANT_GDP` (`4`) | `K=V=128, n_h in 2..4` | **Supported** (`19.5 KiB` LDS; multi-Householder `n_h in 2..4`, dense/varlen/paged, `L2Norm`) | **Supported** (`<= 23.1 KiB` LDS; all 3 ckpt modes, `0`-atomic GQA) | **Supported** (`0 B` WS/LDS, `n_h in 2..4`, K/V-first, FP32/BF16) | **Supported** (`0 B` WS/LDS, MTP chain & EAGLE tree, `intermediate_states_out`) | In-kernel Q/K L2Norm & beta sigmoid |
+| `HCU_LA_VARIANT_GDN2` (`5`) | `K=128, V=128` | **Supported** (`<= 20.5 KiB` LDS; channel-wise `beta`/`w`/`g`, `SAFE_GATE` Frobenius bound, dense/varlen/paged) | **Supported** (`<= 20.5 KiB` LDS; cancellation-free prefix+suffix `dG`, all 3 ckpt modes, `0`-atomic GQA) | **Supported** (`0 B` WS/LDS, K/V-first, FP32/BF16, `SAFE_GATE`) | **Supported** (`0 B` WS/LDS, MTP chain & EAGLE tree, `intermediate_states_out`) | In-kernel Q/K L2Norm, `SAFE_GATE`, beta sigmoid |
 
 ---
 
@@ -129,7 +129,7 @@ Supported wheel build environment variables: `GFX_VERSION` (`938` | `936`), `ROC
 | `HCU_LA_FLAG_PAGED_FINAL_STATE` | `1u << 7` | Indexes `final_state_ptr` / `state_out_ptr` via `d_cache_indices`. | Indexes `final_state_ptr` / `state_out_ptr` via `d_cache_indices` (or `d_write_cache_indices` in Recurrent). |
 | `HCU_LA_FLAG_INIT_STATE_BF16` | `1u << 8` | `initial_state_ptr` / `state_in_ptr` stores IEEE BF16 (`2 B/elem`). | `initial_state_ptr` / `state_in_ptr` stores IEEE BF16 (`2 B/elem`; may mix with FP32 `final_state` when out-of-place). |
 | `HCU_LA_FLAG_FINAL_STATE_BF16` | `1u << 9` | `final_state_ptr` / `state_out_ptr` stores IEEE BF16 (`2 B/elem`). | `final_state_ptr` / `state_out_ptr` stores IEEE BF16 (`2 B/elem`). |
-| `HCU_LA_FLAG_INTERMEDIATE_STATE_BF16` | `1u << 10` | N/A (`TARGET_VERIFY` unsupported on GDN). | `intermediate_states_out_ptr` `[B, T_q, Hv, 128, 128]` stores IEEE BF16 instead of FP32. |
+| `HCU_LA_FLAG_INTERMEDIATE_STATE_BF16` | `1u << 10` | `intermediate_states_out_ptr` `[B, T_q, Hv, 128, 128]` stores IEEE BF16 instead of FP32 in `TARGET_VERIFY`. | `intermediate_states_out_ptr` `[B, T_q, Hv, 128, 128]` stores IEEE BF16 instead of FP32. |
 | `HCU_LA_FLAG_AUTO_CP` | `1u << 11` | Enables intra-device Auto-CP segment parallelism (`min_seg = 25` chunks) across long sequences. | Enables 2-Stage Chunk-Parallel FWD on dense non-paged `I3` shapes (`B * Hv <= 96`, `per_seq_chunks >= 8`). |
 | `HCU_LA_FLAG_LITERAL_ZERO_SCALE` | `1u << 12` | Treats `fusion.scale == 0.0f` as literal `0.0f` instead of `1 / sqrt(128)`. | Treats `fusion.scale == 0.0f` as literal `0.0f` instead of `1 / sqrt(128)`. |
 
@@ -165,7 +165,7 @@ Every public struct is locked by compile-time `static_assert(sizeof(...))` in C1
 | `HcuLaFwdParams` | `344 B` | Forward training & SGLang `EXTEND` descriptor (`struct_size = 344`, `abi_version = 1`). |
 | `HcuLaBwdParams` | `424 B` | Backward training descriptor (`struct_size = 424`, `abi_version = 1`). |
 | `HcuLaRecurrentParams` | `288 B` | Zero-workspace `DECODE` (`T_q = 1`) & `TARGET_VERIFY` (`T_q in 2..16`) descriptor (`struct_size = 288`, `abi_version = 1`). |
-| `HcuLaSuperDecodeParams` | `280 B` | 4-in-1 fused V-first GDN `SuperDecode` (`T = 1`, `0 B` caller workspace) descriptor (`struct_size = 280`, `abi_version = 1`). |
+| `HcuLaSuperDecodeParams` | `280 B` | 4-in-1 fused V-first GDN & KDA `SuperDecode` (`T = 1`, `0 B` caller workspace) descriptor (`struct_size = 280`, `abi_version = 1`). |
 
 #### `HcuLaTopology` (`112 B`) Field Reference
 
@@ -214,7 +214,7 @@ Every public struct is locked by compile-time `static_assert(sizeof(...))` in C1
 | Field | C Type | Default (`*_init`) | Contract |
 | --- | --- | --- | --- |
 | `struct_size`, `abi_version` | `uint32_t` | `280, 1` | Validated by `hcu_la_super_decode_validate`. |
-| `variant` | `HcuLaVariant` | `HCU_LA_VARIANT_GDN` | Must be `HCU_LA_VARIANT_GDN` (`1`); other variants return `UNSUPPORTED`. |
+| `variant` | `HcuLaVariant` | `HCU_LA_VARIANT_GDN` | Supported for `HCU_LA_VARIANT_GDN` (`1`) and `HCU_LA_VARIANT_KDA` (`2`); other variants return `UNSUPPORTED`. |
 | `flags` | `uint32_t` | `CONV_SILU \| USE_QK_L2NORM \| NORM_BEFORE_GATE \| SSM_IS_BF16 \| NORM_W_SHARED \| IDX_IS_I32` | Bitwise OR of `HcuLaSuperDecodeFlags`. |
 | `q_ptr`, `k_ptr` | `const void*` | `NULL` | Required `BF16` `[B, Hq * 128]` (`4 B` aligned) with `q/k_row_stride_elems >= Hq * 128` (`0` -> `Hq * 128`). |
 | `v_ptr`, `z_ptr` | `const void*` | `NULL` | `v_ptr` required `BF16` `[B, Hv * 128]`; `z_ptr` optional `BF16` `[B, Hv * 128]` (`NULL` disables SiLU gate). |
@@ -273,8 +273,8 @@ Let $N = \text{topo.num\_tokens}$ (`B * T_seq` for dense, `total_tokens` for var
 - **Zero-Workspace & Zero-LDS `DECODE` / `TARGET_VERIFY` (`hcu_la_recurrent_run`)**:
   - `q_ptr`, `k_ptr`: `BF16 [B, T_q, Hq, 128]` (optional even row stride `>= Hq * 128`); `v_ptr`: `BF16 [B, T_q, Hv, 128]` (optional even row stride `>= Hv * 128`); `o_ptr`: `BF16 [B, T_q, Hv, 128]`.
   - `state_in_ptr`, `state_out_ptr`: `[N_slots, Hv, 128, 128]` (`FP32` or `BF16`; `[K, V]` or `[V, K]`; optional even `state_slot_stride_elems >= Hv * 16384`).
-  - **Speculative `TARGET_VERIFY` (`T_q in 2..16`, KDA)**: `d_parent_token_idx == NULL` executes a linear MTP chain (`0 -> 1 -> ... -> T_q - 1`); `d_parent_token_idx != NULL` (`int32_t[B, T_q]`) executes an EAGLE draft tree (requires `intermediate_states_out_ptr != NULL`). Setting `commit_final_to_pool = 0` leaves the main `MambaPool` untouched during draft verification.
-- **4-in-1 Fused GDN `SuperDecode` (`hcu_la_super_decode_run`)**:
+  - **Speculative `TARGET_VERIFY` (`T_q in 2..16`, all 5 variants)**: `d_parent_token_idx == NULL` executes a linear MTP chain (`0 -> 1 -> ... -> T_q - 1`); `d_parent_token_idx != NULL` (`int32_t[B, T_q]`) executes an EAGLE draft tree (requires `intermediate_states_out_ptr != NULL`). Setting `commit_final_to_pool = 0` leaves the main `MambaPool` untouched during draft verification.
+- **4-in-1 Fused GDN & KDA `SuperDecode` (`hcu_la_super_decode_run`)**:
   - Single-kernel launch (`0 B` caller workspace, HIP Graph capture-safe) fusing: (1) zero-copy strided read of `q, k, v, z, a, b` from `in_proj`; (2) in-place `causal_conv1d_update` ($W \in \{2, 3, 4\}$, optional SiLU) over `conv_dim = 2*Hq*128 + Hv*128`; (3) V-first (`[num_slots, Hv, V=128, K=128]`) paged GDN recurrent update (FP32 or BF16, optional Q/K L2Norm, fused gate projection); and (4) per-head `RMSNormGated`.
 - **Fused Per-Head `RMSNormGated` (`hcu_la_rmsnorm_gated_bf16` & `hcu_la_rmsnorm_gated_quant_fp8`)**:
   - `head_dim == 128`, `0 B` LDS, optional 16B-aligned strided `x_ptr`/`z_ptr` (`stride % 8 == 0`), shared `[128]` or per-head `[num_heads, 128]` BF16/FP32 `w_ptr`.
@@ -624,7 +624,7 @@ def fused_recurrent_kda(
 # training, varlen, or T > 16 delegates seamlessly to chunk_kda.
 ```
 
-> **Note on `chunk_mamba2`, `chunk_gdp`, `chunk_gdn2`, `fused_recurrent_gdn2`**: Exported in `hcu_linear_attn` for cross-architecture Python API parity (`FakeTensor` shape inference succeeds), while GPU execution on `gfx936`/`gfx938` raises `HcuLaError(HCU_LA_STATUS_UNSUPPORTED)`.
+> **Note on `chunk_mamba2`, `chunk_gdp`, `chunk_gdn2`, `fused_recurrent_gdn2`**: All 5 linear-attention variants (`GDN`, `KDA`, `Mamba-2`, `GDP`, `GDN-2`) are natively supported on both `gfx936` and `gfx938` across PyTorch Autograd, `FakeTensor` / `torch.compile`, and SGLang `EXTEND` / `DECODE` / `TARGET_VERIFY` (`hcu_la_super_decode_run` supports `GDN` and `KDA`).
 
 #### PyTorch Autograd Example
 

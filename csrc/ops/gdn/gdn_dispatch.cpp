@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ops/gdn/gdn_dispatch.h"
 
+#include "ops/gdn/gfx936-gfx938/decode_gfx938.h"
 #include "ops/gdn/gfx936-gfx938/gdn_internal_api.h"
 
 namespace hcu_la::ops::gdn {
@@ -225,6 +226,14 @@ HcuLaStatus bwd_run(const HcuLaBwdParams* params, hipStream_t stream) {
 HcuLaStatus recurrent_run(const HcuLaRecurrentParams* params, hipStream_t stream) {
     const bool init_bf16 = (params->flags & HCU_LA_FLAG_INIT_STATE_BF16) != 0u;
     const bool final_bf16 = (params->flags & HCU_LA_FLAG_FINAL_STATE_BF16) != 0u;
+    const bool paged_init = (params->flags & HCU_LA_FLAG_PAGED_INIT_STATE) != 0u;
+    const bool paged_final = (params->flags & HCU_LA_FLAG_PAGED_FINAL_STATE) != 0u;
+    const bool fuse_raw_gate = (params->flags & HCU_LA_FLAG_FUSE_RAW_GATE) != 0u;
+    const bool raw_gate_legacy_ok =
+        !fuse_raw_gate ||
+        (params->fusion.raw_a_ptr != nullptr &&
+         params->fusion.raw_b_ptr != nullptr &&
+         params->fusion.dt_bias_ptr != nullptr);
     const bool simple_decode =
         params->query_tokens_per_seq == 1 &&
         params->commit_final_to_pool != 0 &&
@@ -235,8 +244,10 @@ HcuLaStatus recurrent_run(const HcuLaRecurrentParams* params, hipStream_t stream
         params->state_in_ptr != nullptr &&
         params->state_out_ptr != nullptr &&
         init_bf16 == final_bf16 &&
+        paged_init == paged_final &&
+        raw_gate_legacy_ok &&
         (params->flags & (HCU_LA_FLAG_FUSE_BETA_SIGMOID | HCU_LA_FLAG_ALLOW_NEG_EIGVAL |
-                          HCU_LA_FLAG_LITERAL_ZERO_SCALE)) == 0u;
+                          HCU_LA_FLAG_LITERAL_ZERO_SCALE | HCU_LA_FLAG_SAFE_GATE)) == 0u;
     if (simple_decode) {
         FlashQlaDecodePagedParams dp;
         flash_qla_decode_paged_params_init(&dp);
@@ -275,7 +286,7 @@ HcuLaStatus recurrent_run(const HcuLaRecurrentParams* params, hipStream_t stream
         dp.v_row_stride_elems = params->v_row_stride_elems;
         return map_status(flash_qla_decode_paged(&dp, stream));
     }
-    return HCU_LA_STATUS_UNSUPPORTED;
+    return flashqla::gfx938::decode::launch_recurrent_verify(params, stream);
 }
 
 HcuLaStatus super_decode_run(const HcuLaSuperDecodeParams* params, hipStream_t stream) {

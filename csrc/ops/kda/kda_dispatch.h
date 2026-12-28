@@ -15,5 +15,6 @@ std::size_t bwd_workspace_bytes(const HcuLaBwdParams* params) noexcept;
 HcuLaStatus bwd_run(const HcuLaBwdParams* params, hipStream_t stream);
 
 HcuLaStatus recurrent_run(const HcuLaRecurrentParams* params, hipStream_t stream);
+HcuLaStatus super_decode_run(const HcuLaSuperDecodeParams* params, hipStream_t stream);
 
 }  // namespace hcu_la::ops::kda

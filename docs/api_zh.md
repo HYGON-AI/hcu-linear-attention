@@ -31,20 +31,20 @@
 
 | 接口层级 | 头文件 / Python 包 | 链接产物 | 适用场景 |
 | --- | --- | --- | --- |
-| **统一纯 C11 ABI** | [`include/hcu_la_c_api.h`](../include/hcu_la_c_api.h) | `libhcu_linear_attn.so` / `libhcu_linear_attn.a` | 框架无关的 GDN / KDA 训练（`FWD`/`BWD`）、SGLang 推理（`EXTEND`/`DECODE`/`TARGET_VERIFY`）、GDN 4 合 1 `SuperDecode`、`RMSNormGated`（`BF16`/`FP8`）与 `QK L2Norm` |
-| **统一 Python 包** | `hcu_linear_attn`（`pip` 包名 `hcu-linear-attention`） | `libhcu_linear_attn.so`（`ctypes` + `torch.library.custom_op`） | PyTorch Autograd、`torch.compile`（`FakeTensor`）、FLA（`chunk_gated_delta_rule`、`chunk_kda`、`fused_recurrent_*`）、SGLang（`MambaPool`、`HybridLinearAttnAdapter`、`super_decode`）、HIP Graph |
+| **统一纯 C11 ABI** | [`include/hcu_la_c_api.h`](../include/hcu_la_c_api.h) | `libhcu_linear_attn.so` / `libhcu_linear_attn.a` | 框架无关的 5 类变体（`GDN`/`KDA`/`Mamba-2`/`GDP`/`GDN-2`）训练（`FWD`/`BWD`）与 SGLang 推理（`EXTEND`/`DECODE`/`TARGET_VERIFY`）、`GDN`/`KDA` 4 合 1 `SuperDecode`、`RMSNormGated`（`BF16`/`FP8`）与 `QK L2Norm` |
+| **统一 Python 包** | `hcu_linear_attn`（`pip` 包名 `hcu-linear-attention`） | `libhcu_linear_attn.so`（`ctypes` + `torch.library.custom_op`） | PyTorch Autograd、`torch.compile`（`FakeTensor`）、FLA（`chunk_gated_delta_rule`、`chunk_kda`、`chunk_mamba2`、`chunk_gdp`、`chunk_gdn2`、`fused_recurrent_*`）、SGLang（`MambaPool`、`HybridLinearAttnAdapter`、`super_decode`）、HIP Graph |
 
 ### `gfx936` / `gfx938` 算子与特性支持矩阵
 
-当前已实现算子均固定分块长度 `C = 32`（`HCU_LA_CHUNK_SIZE`）、头维度 `K = 128, V = 128`，支持任意分组头比例 `Hv % Hq == 0`（`1 <= Hv <= 16384`）。
+全部 5 类线性注意力变体均已实现分块长度 `C = 32`（`HCU_LA_CHUNK_SIZE`），支持任意分组头比例 `Hv % Hq == 0`（`1 <= Hv <= 16384`）。
 
 | 变体枚举 | 头维度 | 分块 `FWD` 与分页 `EXTEND` | 分块 `BWD`（`I3` / `FACTORS_ONLY` / `FULL_WITH_H`） | 单步 `DECODE`（`T_q = 1`） | 投机校验 `TARGET_VERIFY`（`T_q in 2..16`） | 融合扩展能力 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `HCU_LA_VARIANT_GDN` (`1`) | `K=128, V=128` | **已支持**（稠密、变长 varlen、分页 FP32/BF16 状态池、`AUTO_CP`、`USE_QK_L2NORM`、零拷贝跨步 `hcu_la_fwd_strided_run`） | **已支持**（`dqkv_is_fp32 == 0`：`dQ, dK, dV` 为 BF16；`dg, dbeta, dh0` 为 FP32） | **已支持**（`0 B` 工作区/`0 B` LDS，稠密/分页 FP32 或 BF16，跨步零拷贝 QKV，融合门控） | 返回 `HCU_LA_STATUS_UNSUPPORTED` | `hcu_la_super_decode_run`（4 合 1）、`hcu_la_rmsnorm_gated_{bf16,quant_fp8}`、`hcu_la_qk_l2norm_{fwd,bwd}` |
-| `HCU_LA_VARIANT_KDA` (`2`) | `K=128, V=128` | **已支持**（稠密 `flags==0` 与 SGLang 融合 `EXTEND` 均为 `0 B` 工作区；支持 `AUTO_CP`、`L2Norm`、`FUSE_RAW_GATE`、`SAFE_GATE`、`-1` 哨兵、`d_has_initial_state`） | **已支持**（`57,344 B/(chunk,Hv)` BFP9 `C32Tape`；`dqkv_is_fp32` 支持 `1` [FP32，默认] 或 `0` [BF16]；`dV` 为 BF16；`dg, dbeta, dh0` 为 FP32） | **已支持**（`0 B` 工作区/`0 B` LDS，K-first 与 V-first，FP32/BF16/混合精度状态池，跨步 QKV，融合门控，独立读写槽位） | **已支持**（`0 B` 工作区/`0 B` LDS，线性 MTP 链与 EAGLE 树 `d_parent_token_idx`、`intermediate_states_out`） | 核内融合 Q/K L2Norm 与原始门控投影 |
-| `HCU_LA_VARIANT_MAMBA2` (`3`) | `K,V in {64,128}` | 主机侧 ABI 校验支持；设备端 `run` 返回 `HCU_LA_STATUS_UNSUPPORTED` | 主机侧 ABI 校验支持；设备端 `run` 返回 `HCU_LA_STATUS_UNSUPPORTED` | 主机侧 ABI 校验支持；设备端 `run` 返回 `HCU_LA_STATUS_UNSUPPORTED` | 主机侧 ABI 校验支持；设备端 `run` 返回 `HCU_LA_STATUS_UNSUPPORTED` | 预留目录（`csrc/ops/mamba2/gfx936-gfx938/`） |
-| `HCU_LA_VARIANT_GDP` (`4`) | `K=V=128, n_h in 2..4` | 主机侧 ABI 校验支持；设备端 `run` 返回 `HCU_LA_STATUS_UNSUPPORTED` | 主机侧 ABI 校验支持；设备端 `run` 返回 `HCU_LA_STATUS_UNSUPPORTED` | 主机侧 ABI 校验支持；设备端 `run` 返回 `HCU_LA_STATUS_UNSUPPORTED` | 主机侧 ABI 校验支持；设备端 `run` 返回 `HCU_LA_STATUS_UNSUPPORTED` | 预留目录（`csrc/ops/gdp/gfx936-gfx938/`） |
-| `HCU_LA_VARIANT_GDN2` (`5`) | `K=128, V=128` | 主机侧 ABI 校验支持；设备端 `run` 返回 `HCU_LA_STATUS_UNSUPPORTED` | 主机侧 ABI 校验支持；设备端 `run` 返回 `HCU_LA_STATUS_UNSUPPORTED` | 主机侧 ABI 校验支持；设备端 `run` 返回 `HCU_LA_STATUS_UNSUPPORTED` | 主机侧 ABI 校验支持；设备端 `run` 返回 `HCU_LA_STATUS_UNSUPPORTED` | 预留目录（`csrc/ops/gdn2/gfx936-gfx938/`） |
+| `HCU_LA_VARIANT_GDN` (`1`) | `K=128, V=128` | **已支持**（稠密、变长 varlen、分页 FP32/BF16 状态池、`AUTO_CP`、`USE_QK_L2NORM`、零拷贝跨步 `hcu_la_fwd_strided_run`） | **已支持**（`dqkv_is_fp32 == 0`：`dQ, dK, dV` 为 BF16；`dg, dbeta, dh0` 为 FP32；GQA 归约内联 Q/K L2Norm VJP） | **已支持**（`0 B` 工作区/`0 B` LDS，稠密/分页 FP32 或 BF16，跨步零拷贝 QKV，融合门控） | **已支持**（`0 B` 工作区/`0 B` LDS，线性 MTP 链与 EAGLE 树 `d_parent_token_idx`、`intermediate_states_out`、混合 FP32/BF16、`SAFE_GATE`） | `hcu_la_super_decode_run`（4 合 1）、`hcu_la_rmsnorm_gated_{bf16,quant_fp8}`、`hcu_la_qk_l2norm_{fwd,bwd}` |
+| `HCU_LA_VARIANT_KDA` (`2`) | `K=128, V=128` | **已支持**（稠密 `flags==0` 与 SGLang 融合 `EXTEND` 均为 `0 B` 工作区；支持 `AUTO_CP`、`L2Norm`、`FUSE_RAW_GATE`、`SAFE_GATE`、`-1` 哨兵、`d_has_initial_state`） | **已支持**（`57,344 B/(chunk,Hv)` BFP9 `C32Tape`；内联前后置辅助核与 Split-V；`dqkv_is_fp32` 支持 `1` [FP32，默认] 或 `0` [BF16]；`dV` 为 BF16；`dg, dbeta, dh0` 为 FP32） | **已支持**（`0 B` 工作区/`0 B` LDS，K-first 与 V-first，FP32/BF16/混合精度状态池，跨步 QKV，融合门控，独立读写槽位） | **已支持**（`0 B` 工作区/`0 B` LDS，线性 MTP 链与 EAGLE 树 `d_parent_token_idx`、`intermediate_states_out`） | `hcu_la_super_decode_run`（4 合 1）、核内融合 Q/K L2Norm 与原始门控投影 |
+| `HCU_LA_VARIANT_MAMBA2` (`3`) | `K,V in {64,128}` | **已支持**（`<= 19.5 KiB` LDS；稠密/变长/分页、可选 `d_skip` 与 `z_gate` SiLU 融合） | **已支持**（`<= 21.0 KiB` LDS；3 种重计算模式、稠密/变长 `dd_skip` 与 `dz`、零原子 GQA） | **已支持**（`0 B` 工作区/`0 B` LDS，全部 `(K,V) in {64,128}^2`、K/V-first、FP32/BF16） | **已支持**（`0 B` 工作区/`0 B` LDS，线性 MTP 链与 EAGLE 树、`intermediate_states_out`） | 融合 `d_skip` + `z_gate` SiLU |
+| `HCU_LA_VARIANT_GDP` (`4`) | `K=V=128, n_h in 2..4` | **已支持**（`19.5 KiB` LDS；多 Householder `n_h in 2..4`、稠密/变长/分页、`L2Norm`） | **已支持**（`<= 23.1 KiB` LDS；3 种重计算模式、零原子 GQA） | **已支持**（`0 B` 工作区/`0 B` LDS、`n_h in 2..4`、K/V-first、FP32/BF16） | **已支持**（`0 B` 工作区/`0 B` LDS，线性 MTP 链与 EAGLE 树、`intermediate_states_out`） | 核内 Q/K L2Norm 与 beta sigmoid |
+| `HCU_LA_VARIANT_GDN2` (`5`) | `K=128, V=128` | **已支持**（`<= 20.5 KiB` LDS；逐通道 `beta`/`w`/`g`、`SAFE_GATE` Frobenius 边界、稠密/变长/分页） | **已支持**（`<= 20.5 KiB` LDS；无相消前缀+后缀 `dG`、3 种重计算模式、零原子 GQA） | **已支持**（`0 B` 工作区/`0 B` LDS、K/V-first、FP32/BF16、`SAFE_GATE`） | **已支持**（`0 B` 工作区/`0 B` LDS，线性 MTP 链与 EAGLE 树、`intermediate_states_out`） | 核内 Q/K L2Norm、`SAFE_GATE`、beta sigmoid |
 
 ---
 
@@ -129,7 +129,7 @@ HCU_LA_PREBUILT_LIB=/path/to/build_938/libhcu_linear_attn.so pip wheel . --no-bu
 | `HCU_LA_FLAG_PAGED_FINAL_STATE` | `1u << 7` | 通过 `d_cache_indices` 索引写回 `final_state_ptr` / `state_out_ptr`。 | 通过 `d_cache_indices`（或 Recurrent 中的 `d_write_cache_indices`）索引写回状态池。 |
 | `HCU_LA_FLAG_INIT_STATE_BF16` | `1u << 8` | `initial_state_ptr` / `state_in_ptr` 元素类型为 IEEE BF16（`2 B/elem`）。 | 同左（非原地更新时允许输入状态与输出状态分别使用 BF16 与 FP32）。 |
 | `HCU_LA_FLAG_FINAL_STATE_BF16` | `1u << 9` | `final_state_ptr` / `state_out_ptr` 元素类型为 IEEE BF16（`2 B/elem`）。 | 同左。 |
-| `HCU_LA_FLAG_INTERMEDIATE_STATE_BF16` | `1u << 10` | 不适用（GDN 未实现 `TARGET_VERIFY`）。 | `intermediate_states_out_ptr` `[B, T_q, Hv, 128, 128]` 以 IEEE BF16 存储每步草稿更新后的状态。 |
+| `HCU_LA_FLAG_INTERMEDIATE_STATE_BF16` | `1u << 10` | `TARGET_VERIFY` 中 `intermediate_states_out_ptr` `[B, T_q, Hv, 128, 128]` 以 IEEE BF16 存储每步草稿状态。 | `intermediate_states_out_ptr` `[B, T_q, Hv, 128, 128]` 以 IEEE BF16 存储每步草稿更新后的状态。 |
 | `HCU_LA_FLAG_AUTO_CP` | `1u << 11` | 开启卡内长序列 Auto-CP 分段并行（最小分段 `25` 个 chunk）。 | 在稠密非分页 `I3` 形状（`B * Hv <= 96` 且单序列 `>= 8` 个 chunk）上启用两阶段块并行 FWD。 |
 | `HCU_LA_FLAG_LITERAL_ZERO_SCALE` | `1u << 12` | 将 `fusion.scale == 0.0f` 视为字面量 `0.0f`，而非默认的 `1 / sqrt(128)`。 | 同左。 |
 
@@ -165,7 +165,7 @@ HCU_LA_PREBUILT_LIB=/path/to/build_938/libhcu_linear_attn.so pip wheel . --no-bu
 | `HcuLaFwdParams` | `344 B` | 前向训练与 SGLang `EXTEND` 参数描述符（`struct_size = 344`、`abi_version = 1`）。 |
 | `HcuLaBwdParams` | `424 B` | 反向训练梯度描述符（`struct_size = 424`、`abi_version = 1`）。 |
 | `HcuLaRecurrentParams` | `288 B` | 零工作区 `DECODE`（`T_q = 1`）与 `TARGET_VERIFY`（`T_q in 2..16`）推理描述符（`struct_size = 288`、`abi_version = 1`）。 |
-| `HcuLaSuperDecodeParams` | `280 B` | 4 合 1 融合 V-first GDN `SuperDecode`（`T = 1`，`0 B` 调用方工作区）描述符（`struct_size = 280`、`abi_version = 1`）。 |
+| `HcuLaSuperDecodeParams` | `280 B` | 4 合 1 融合 V-first GDN / KDA `SuperDecode`（`T = 1`，`0 B` 调用方工作区）描述符（`struct_size = 280`、`abi_version = 1`）。 |
 
 #### `HcuLaTopology`（`112 B`）字段说明
 
@@ -214,7 +214,7 @@ HCU_LA_PREBUILT_LIB=/path/to/build_938/libhcu_linear_attn.so pip wheel . --no-bu
 | 字段名 | C 类型 | `*_init` 默认值 | 契约说明 |
 | --- | --- | --- | --- |
 | `struct_size`, `abi_version` | `uint32_t` | `280, 1` | 由 `hcu_la_super_decode_validate` 严格校验。 |
-| `variant` | `HcuLaVariant` | `HCU_LA_VARIANT_GDN` | 必须为 `HCU_LA_VARIANT_GDN`（`1`）；其余变体返回 `UNSUPPORTED`。 |
+| `variant` | `HcuLaVariant` | `HCU_LA_VARIANT_GDN` | 支持 `HCU_LA_VARIANT_GDN`（`1`）与 `HCU_LA_VARIANT_KDA`（`2`）；其余变体返回 `UNSUPPORTED`。 |
 | `flags` | `uint32_t` | `CONV_SILU \| USE_QK_L2NORM \| NORM_BEFORE_GATE \| SSM_IS_BF16 \| NORM_W_SHARED \| IDX_IS_I32` | `HcuLaSuperDecodeFlags` 位掩码组合。 |
 | `q_ptr`, `k_ptr` | `const void*` | `NULL` | 必传 `BF16` `[B, Hq * 128]`（`4 B` 对齐），`q/k_row_stride_elems >= Hq * 128`（`0` 默认紧凑）。 |
 | `v_ptr`, `z_ptr` | `const void*` | `NULL` | `v_ptr` 必传 `BF16` `[B, Hv * 128]`；`z_ptr` 可选 `BF16` `[B, Hv * 128]`（`NULL` 跳过 SiLU 门控）。 |
@@ -268,8 +268,8 @@ HCU_LA_PREBUILT_LIB=/path/to/build_938/libhcu_linear_attn.so pip wheel . --no-bu
 
 - **零工作区、零 LDS 递推推理（`hcu_la_recurrent_run`）**：
   - `q_ptr, k_ptr: BF16 [B, T_q, Hq, 128]`（支持偶数跨步 `>= Hq * 128`）；`v_ptr: BF16 [B, T_q, Hv, 128]`（支持偶数跨步 `>= Hv * 128`）；`o_ptr: BF16 [B, T_q, Hv, 128]`。
-  - **投机解码 `TARGET_VERIFY`（`T_q in 2..16`，KDA）**：`d_parent_token_idx == NULL` 执行线性 MTP 草稿链；`d_parent_token_idx != NULL`（`int32_t[B, T_q]`）执行 EAGLE 草稿树并行验证（要求 `intermediate_states_out_ptr != NULL`）。`commit_final_to_pool = 0` 在验证期间不污染主状态池。
-- **4 合 1 融合 GDN `SuperDecode`（`hcu_la_super_decode_run`）**：
+  - **投机解码 `TARGET_VERIFY`（`T_q in 2..16`，全部 5 类变体）**：`d_parent_token_idx == NULL` 执行线性 MTP 草稿链；`d_parent_token_idx != NULL`（`int32_t[B, T_q]`）执行 EAGLE 草稿树并行验证（要求 `intermediate_states_out_ptr != NULL`）。`commit_final_to_pool = 0` 在验证期间不污染主状态池。
+- **4 合 1 融合 GDN / KDA `SuperDecode`（`hcu_la_super_decode_run`）**：
   - 单次核函数发射（`0 B` 调用方工作区，原生支持 HIP Graph）融合：（1）零拷贝跨步读取 `in_proj` 输出切片 `q, k, v, z, a, b`；（2）对 `conv_dim = 2*Hq*128 + Hv*128` 原地执行 `causal_conv1d_update`（$W \in \{2, 3, 4\}$ 与可选 SiLU）；（3）V-first（`[num_slots, Hv, V=128, K=128]`）分页 GDN 状态原地更新（FP32/BF16、Q/K L2Norm 与融合门控）；（4）寄存器内逐头 `RMSNormGated`。
 - **融合逐头 `RMSNormGated`（`hcu_la_rmsnorm_gated_bf16` 与 `hcu_la_rmsnorm_gated_quant_fp8`）**：
   - `head_dim == 128`、`0 B` LDS，支持 16B 对齐跨步行视图（`stride % 8 == 0`）及共享 `[128]` / 逐头 `[num_heads, 128]` BF16/FP32 权重。
@@ -618,7 +618,7 @@ def fused_recurrent_kda(
 # 训练求导、变长或 T > 16 时自动无缝转发至 chunk_kda。
 ```
 
-> **关于 `chunk_mamba2`、`chunk_gdp`、`chunk_gdn2`、`fused_recurrent_gdn2` 的说明**：为保持跨架构 Python API 一致性，这些符号已导出且支持 `FakeTensor` 形状推导，但在 `gfx936`/`gfx938` 设备上实际执行时会抛出 `HcuLaError(HCU_LA_STATUS_UNSUPPORTED)`。
+> **关于 `chunk_mamba2`、`chunk_gdp`、`chunk_gdn2`、`fused_recurrent_gdn2` 的说明**：全部 5 类线性注意力变体（`GDN`、`KDA`、`Mamba-2`、`GDP`、`GDN-2`）均已在 `gfx936`/`gfx938` 上完整支持 PyTorch Autograd、`FakeTensor` / `torch.compile` 与 SGLang `EXTEND` / `DECODE` / `TARGET_VERIFY` 推理（`hcu_la_super_decode_run` 支持 `GDN` 与 `KDA`）。
 
 #### PyTorch Autograd 训练示例
 

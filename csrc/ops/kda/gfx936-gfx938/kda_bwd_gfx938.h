@@ -120,7 +120,14 @@ __device__ __forceinline__ T lds_read_arg(const T& field) {
 template <typename TArgs>
 __device__ __forceinline__ void stage_args_to_lds(TArgs& lds_dst, const TArgs& src, int tid) {
     if (tid == 0) {
-        lds_dst = src;
+        TArgs tmp = src;
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+        lds_dst = tmp;
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
     }
 }
 

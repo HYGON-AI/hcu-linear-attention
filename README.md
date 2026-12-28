@@ -4,9 +4,13 @@ Native HIP/C++17 linear-attention operator library for **`gfx936`** and **`gfx93
 
 ## Operator Coverage
 
-- **GDN (`HCU_LA_VARIANT_GDN`, `C=32, K=128, V=128`, BF16 I/O + FP32/BF16 state)**: Implemented under `csrc/ops/gdn/gfx936-gfx938/` — Chunk-32 Prefill & Paged `EXTEND` (`AG + QK`, 3-CTA/CU `H^T`-resident Stage-2, Auto-CP, device LPT varlen sort, fused Q/K L2Norm, zero-copy strided `mixed_qkv`), Backward (`AG`, `PrepareH`, 8-wave/3-CTA `Core`, `CP Seed`, `GQA Reduce`), `T=1` Decode / Paged Decode, 4-in-1 `SuperDecode`, `RMSNormGated` (`BF16` & `FP8`), and standalone `QK L2Norm` (`FWD`/`BWD`).
-- **KDA (`HCU_LA_VARIANT_KDA`, `C=32, K=128, V=128`, BF16 I/O + FP32/BF16 state)**: Implemented under `csrc/ops/kda/gfx936-gfx938/` — Chunk-32 Prefill + SGLang Paged `EXTEND` (`0 B` workspace, in-kernel L2Norm & fused raw gate, Auto-CP, cold rescue), BFP9 `C32Tape` Backward (`I3` / `FACTORS_ONLY` / `FULL_WITH_H`, 0-atomic GQA), and `0 B`-LDS / `0 B`-workspace `DECODE` & `TARGET_VERIFY` (MTP chain + EAGLE tree).
-- **Mamba-2, GDP, GDN-2**: Reserved empty directories (`csrc/ops/{mamba2,gdp,gdn2}/gfx936-gfx938/.gitkeep`); runtime calls return `HCU_LA_STATUS_UNSUPPORTED` on `gfx936`/`gfx938`.
+All 5 linear-attention variants are natively implemented for both `gfx936` and `gfx938` (`C=32`, unified C11 ABI + PyTorch/FLA/SGLang):
+
+- **GDN (`HCU_LA_VARIANT_GDN`, `C=32, K=128, V=128`)**: Chunk-32 Prefill & Paged `EXTEND` (`AG + QK`, 3-CTA/CU `H^T`-resident Stage-2, Auto-CP, device LPT varlen sort, fused Q/K L2Norm, zero-copy strided `mixed_qkv`), Backward (inlined Q/K L2Norm VJP in GQA reduction, 3 checkpoint modes), `0 B`-WS/LDS `DECODE` & `TARGET_VERIFY` (linear MTP chain & EAGLE tree `d_parent_token_idx`, `intermediate_states_out`), 4-in-1 `SuperDecode`, `RMSNormGated` (`BF16` & `FP8`), and standalone `QK L2Norm`.
+- **KDA (`HCU_LA_VARIANT_KDA`, `C=32, K=128, V=128`)**: Chunk-32 Prefill + SGLang Paged `EXTEND` (`0 B` workspace on dense `flags==0` & SGLang fused `EXTEND`, in-kernel L2Norm & fused raw gate, Auto-CP, 2-term BF16-split Schur inversion + cold rescue), BFP9 `C32Tape` Backward (inlined `g_cumsum` / `l2norm_fwd` / `l2norm_vjp` / `beta_vjp`, Split-V low-`B*Hv` scaling, 0-atomic GQA), `0 B`-WS/LDS `DECODE` & `TARGET_VERIFY` (MTP chain & EAGLE tree), and 4-in-1 `SuperDecode`.
+- **Mamba-2 (`HCU_LA_VARIANT_MAMBA2`, `C=32, K,V in {64,128}`)**: `<= 21.5 KiB`-LDS Chunk-32 Prefill, Paged `EXTEND`, Backward (optional `d_skip` & `z_gate` SiLU fusion across dense/varlen), and `0 B`-WS/LDS `DECODE` & `TARGET_VERIFY`.
+- **GDP (`HCU_LA_VARIANT_GDP`, `C=32, K=128, V=128, n_h in 2..4`)**: Multi-Householder (`n_h` updates/token) Chunk-32 Prefill (`19.5 KiB` LDS), Backward (`<= 23.1 KiB` LDS, 3 checkpoint modes), and `0 B`-WS/LDS `DECODE` & `TARGET_VERIFY`.
+- **GDN-2 (`HCU_LA_VARIANT_GDN2`, `C=32, K=128, V=128`)**: Channel-wise erase `beta`, write `w`, and decay `g` with optional `SAFE_GATE` Frobenius bound (`<= 20.5 KiB` LDS FWD & cancellation-free BWD, `0 B`-WS/LDS `DECODE` & `TARGET_VERIFY`).
 
 ## Repository Structure
 
@@ -14,18 +18,14 @@ Native HIP/C++17 linear-attention operator library for **`gfx936`** and **`gfx93
 include/
   hcu_la_c_api.h                     # Pure-C11 unified ABI (Torch-free, explicit hipStream_t)
 csrc/
-  api/hcu_la_dispatch.cpp            # Unified C11 dispatcher (GDN & KDA active; others UNSUPPORTED)
+  api/hcu_la_dispatch.cpp            # Unified C11 dispatcher (all 5 variants active)
   common/                            # Shared pure-host ABI validator & Auto-CP planner
   ops/
-    gdn/
-      gdn_dispatch.{h,cpp}           # Unified C11 GDN bridge
-      gfx936-gfx938/                 # gfx936/gfx938 GDN kernels & internal backend
-    kda/
-      kda_dispatch.{h,cpp}           # Unified C11 KDA bridge
-      gfx936-gfx938/                 # gfx936/gfx938 KDA FWD, BWD & Infer kernels
-    mamba2/gfx936-gfx938/            # Reserved directory
-    gdp/gfx936-gfx938/               # Reserved directory
-    gdn2/gfx936-gfx938/              # Reserved directory
+    gdn/                             # GDN bridge + gfx936/gfx938 FWD/BWD/Decode/Verify/SuperDecode
+    kda/                             # KDA bridge + gfx936/gfx938 FWD/BWD/Infer/SuperDecode
+    mamba2/                          # Mamba-2 bridge + gfx936/gfx938 FWD/BWD/Infer
+    gdp/                             # GDP bridge + gfx936/gfx938 FWD/BWD/Infer
+    gdn2/                            # GDN-2 bridge + gfx936/gfx938 FWD/BWD/Infer
 gates/
   check_asm_gates_gfx938.py          # gfx936/gfx938 ISA, 0-spill, LDS<=32KiB, occupancy & .text gate
   audit_vram_ledger.py               # 1L/48L/60L workspace & cross-layer VRAM ledger audit
@@ -39,7 +39,7 @@ docs/
   api.md                             # Public C11 & Python API reference (English)
   api_zh.md                          # Public C11 & Python API reference (Chinese)
   overview.md                        # Architecture ceilings, operator coverage & verification
-  operators/{gdn,kda}/design.md      # GDN & KDA mathematical contracts & kernel design
+  operators/{gdn,kda,mamba2,gdp,gdn2}/design.md
 ```
 
 ## Build, Packaging & Verification
@@ -72,6 +72,9 @@ HCU_LA_RUN_GPU_TESTS=1 HCU_LA_LIB_PATH=build_938/libhcu_linear_attn.so pytest te
 - [Operators Index](docs/operators/README.md)
 - [GDN Design (`gfx936` / `gfx938`)](docs/operators/gdn/design.md)
 - [KDA Design (`gfx936` / `gfx938`)](docs/operators/kda/design.md)
+- [Mamba-2 Design (`gfx936` / `gfx938`)](docs/operators/mamba2/design.md)
+- [GDP Design (`gfx936` / `gfx938`)](docs/operators/gdp/design.md)
+- [GDN-2 Design (`gfx936` / `gfx938`)](docs/operators/gdn2/design.md)
 
 ## License
 

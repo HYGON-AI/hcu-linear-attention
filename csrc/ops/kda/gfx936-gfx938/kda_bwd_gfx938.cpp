@@ -6,29 +6,25 @@
 //
 //
 // Pipeline (Zero Extra VRAM, 0 Global Atomics, <= 21.3 KiB LDS -> 3 CTAs/CU):
-//   Pre-pass  (0 B LDS, flag-gated):
+//   Pre-pass  (0 B LDS, device varlen only when d_chunk_offsets omitted):
 //     - kda_bwd_build_chunk_offsets_kernel   (device varlen chunk_offsets)
-//     - kda_bwd_qk_l2norm_fwd_kernel         (USE_QK_L2NORM)
-//     - kda_bwd_g_cumsum_kernel              (FUSE_RAW_GATE -> chunk-local base-2 g_cum)
-//   Stage 0   (chunk-parallel, 20.5 KiB LDS):
-//     - kda_bwd_prep_wu_kernel               (Akk [I3 or saved], W, U -> C32Tape)
-//   Stage 1   (Split-V forward replay or chunk-parallel FULL_WITH_H, 12.5 KiB LDS):
+//   Stage 0   (chunk-parallel, 21.4 KiB LDS, fused L2Norm FWD + raw-gate base-2 cumsum):
+//     - kda_bwd_prep_wu_kernel               (optional L2Norm + g_cumsum + Akk/Aqk + W, U -> C32Tape)
+//   Stage 1   (CU-aware Split-V forward replay or chunk-parallel FULL_WITH_H, <= 21.3 KiB LDS):
 //     - kda_bwd_fullh_y_kernel               (FULL_WITH_H chunk-parallel from saved_h_ptr)
-//     - kda_bwd_replay_state_kernel<VSub>    (SV=4 [VSub=32] or SV=2 [VSub=64] -> BFP9 H, Y)
-//   Stage 2   (Split-V reverse dH scan, 19.0 KiB LDS):
+//     - kda_bwd_replay_state_kernel<VSub>    (SV=8/4/2/1 [VSub=16/32/64/128] -> BFP9 H, Y)
+//   Stage 2   (CU-aware Split-V reverse dH scan, <= 19.0 KiB LDS):
 //     - kda_bwd_rev_state_kernel<VSub>       (Aqk, dY, dZ, dV, dH_prev, dH0 -> BFP9 dH, dZ)
-//   Stage 3   (chunk-parallel GQA-fused epilogue, 14.0 KiB LDS, 0 atomics):
+//   Stage 3   (chunk-parallel GQA-fused epilogue, 18.7 KiB LDS, 0 atomics, fused L2Norm/Beta VJP):
 //     - kda_bwd_epilogue_kernel              (dq0/dk0/dkg/dP/dF/hb_k + midpoint/cold qv/rv/tv
-//                                             + exact reverse-suffix dG + dBeta + dQ/dK)
-//   Post-pass (0 B LDS, flag-gated):
-//     - kda_bwd_qk_l2norm_vjp_kernel         (USE_QK_L2NORM VJP)
-//     - kda_bwd_beta_vjp_kernel              (FUSE_BETA_SIGMOID / ALLOW_NEG_EIGVAL VJP)
+//                                             + exact reverse-suffix dG + dBeta VJP + dQ/dK L2Norm VJP)
 
 #include "ops/kda/gfx936-gfx938/kda_bwd_gfx938.h"
 #include "ops/kda/gfx936-gfx938/kda_common_gfx938.h"
 
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -101,127 +97,6 @@ void kda_bwd_build_chunk_offsets_kernel(
     }
 }
 
-// ============================================================================
-// Pre-Pass 1: Q/K L2-Normalization Forward (0 B LDS, 4 waves/CTA)
-// ============================================================================
-__global__ __launch_bounds__(256, 4)
-void kda_bwd_qk_l2norm_fwd_kernel(
-    const void* q_in,
-    const void* k_in,
-    void* q_out,
-    void* k_out,
-    float* q_rstd,
-    float* k_rstd,
-    int total_rows,
-    float eps) {
-#pragma clang fp contract(off)
-    const int wave_id = static_cast<int>(threadIdx.x >> 6);
-    const int lane = static_cast<int>(threadIdx.x & 63u);
-    const int row = static_cast<int>(blockIdx.x) * 4 + wave_id;
-    if (row >= total_rows) return;
-
-    const std::size_t off_u32 = static_cast<std::size_t>(row) * 64u + static_cast<std::size_t>(lane);
-    const std::uint32_t q_raw = dev::as_global_const<std::uint32_t>(q_in)[off_u32];
-    const std::uint32_t k_raw = dev::as_global_const<std::uint32_t>(k_in)[off_u32];
-
-    const prim::vec2_fp32 q2 = prim::bf16x2_to_f32x2(q_raw);
-    const prim::vec2_fp32 k2 = prim::bf16x2_to_f32x2(k_raw);
-
-    const float sq = prim::warp_sum_64(fmaf(q2[0], q2[0], q2[1] * q2[1]));
-    const float sk = prim::warp_sum_64(fmaf(k2[0], k2[0], k2[1] * k2[1]));
-    const float rq = dev::kda_rsqrt_exact(sq + eps);
-    const float rk = dev::kda_rsqrt_exact(sk + eps);
-
-    if (lane == 0) {
-        dev::as_global_mut<float>(q_rstd)[row] = rq;
-        dev::as_global_mut<float>(k_rstd)[row] = rk;
-    }
-
-    const std::uint32_t qo = prim::pack_bf16x2_fast(q2[0] * rq, q2[1] * rq);
-    const std::uint32_t ko = prim::pack_bf16x2_fast(k2[0] * rk, k2[1] * rk);
-    dev::as_global_mut<std::uint32_t>(q_out)[off_u32] = qo;
-    dev::as_global_mut<std::uint32_t>(k_out)[off_u32] = ko;
-}
-
-// ============================================================================
-// Pre-Pass 2: Raw Gate + Optional Safe-Gate -> Chunk-Local Base-2 Cumsum (0 B LDS)
-// ============================================================================
-__global__ __launch_bounds__(256, 4)
-void kda_bwd_g_cumsum_kernel(
-    const void* g_src_ptr,
-    const float* a_log_ptr,
-    const void* dt_bias_ptr,
-    float* g_cum_out,
-    const std::int64_t* d_cu_seqlens,
-    const std::int64_t* d_chunk_offsets,
-    int is_varlen,
-    int per_seq_tokens,
-    int num_sequences,
-    int total_chunks,
-    int Hv,
-    int src_is_bf16,
-    int dt_bias_is_bf16,
-    int safe_gate,
-    float sp_beta,
-    float inv_sp_beta,
-    float sp_thresh,
-    float lower_bound) {
-#pragma clang fp contract(off)
-    const int hv = static_cast<int>(blockIdx.x);
-    const int chunk_id = static_cast<int>(blockIdx.y);
-    std::int64_t tok0 = 0;
-    int rows = 0, seq = 0, lc = 0, seq_chunks = 0;
-    if (!dev::locate_chunk_span(is_varlen, per_seq_tokens, num_sequences, total_chunks,
-                                d_cu_seqlens, d_chunk_offsets, chunk_id,
-                                tok0, rows, seq, lc, seq_chunks)) {
-        return;
-    }
-    const int wave_id = static_cast<int>(threadIdx.x >> 6);
-    const int lane = static_cast<int>(threadIdx.x & 63u);
-    const int t = lane & 31;
-    const int half = lane >> 5;
-    const int k_off = wave_id * 32;
-
-    const bool use_proj = (a_log_ptr != nullptr);
-    const float neg_exp_a =
-        use_proj ? -dev::hw_expf(fminf(dev::as_global_const<float>(a_log_ptr)[hv], 88.0F)) : 0.0F;
-    const bool apply_lb = (safe_gate != 0) && (lower_bound < 0.0F);
-    const std::size_t row_stride = static_cast<std::size_t>(Hv) * 128u;
-    const std::size_t tok_base =
-        (static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(t)) * static_cast<std::size_t>(Hv) +
-         static_cast<std::size_t>(hv)) * 128u;
-    (void)row_stride;
-
-    for (int c = 0; c < 32; c += 2) {
-        const int d = k_off + c + half;
-        float g_log2 = 0.0F;
-        if (t < rows) {
-            const std::size_t g_idx = tok_base + static_cast<std::size_t>(d);
-            float g_val = (src_is_bf16 != 0)
-                ? prim::bf16_to_f32(dev::as_global_const<std::uint16_t>(g_src_ptr)[g_idx])
-                : dev::as_global_const<float>(g_src_ptr)[g_idx];
-            if (use_proj) {
-                float dt = 0.0F;
-                if (dt_bias_ptr != nullptr) {
-                    const std::size_t dt_idx = static_cast<std::size_t>(hv) * 128u + static_cast<std::size_t>(d);
-                    dt = (dt_bias_is_bf16 != 0)
-                        ? prim::bf16_to_f32(dev::as_global_const<std::uint16_t>(dt_bias_ptr)[dt_idx])
-                        : dev::as_global_const<float>(dt_bias_ptr)[dt_idx];
-                }
-                g_val = neg_exp_a * dev::kda_softplus_f32(g_val + dt, sp_beta, inv_sp_beta, sp_thresh);
-            }
-            if (apply_lb) {
-                g_val = fmaxf(g_val, lower_bound);
-            }
-            g_log2 = fmaxf(g_val * kLog2E, -320.0F);
-        }
-        const float gc = dev::scan_prefix_32(g_log2, lane);
-        if (t < rows) {
-            dev::as_global_mut<float>(g_cum_out)[tok_base + static_cast<std::size_t>(d)] = gc;
-        }
-    }
-}
-
 template <bool Pad>
 struct Panel32x32 {
     std::uint16_t d[32][32];
@@ -233,9 +108,50 @@ struct Panel32x32<true> {
 };
 
 // ============================================================================
-// Stage 0: 8-Wave Chunk-Parallel Akk + Aqk (I3 or Saved) + W + U Preparation
-// Grid: (Hv, total_chunks), Block: 512 (8 waves), LDS: 21,408 B (3blk/24w!)
+// Stage 0: 8-Wave Chunk-Parallel Fused L2Norm + g_cumsum + Akk + Aqk + W + U
+// Grid: (Hv, total_chunks), Block: 512 (8 waves), LDS <= 21,504 B (3blk/24w!)
 // ============================================================================
+struct KdaBwdPrepArgs {
+    const void* q_ptr;
+    const void* k_ptr;
+    const void* v_ptr;
+    const void* g_in_ptr;
+    const float* a_log_ptr;
+    const void* dt_bias_ptr;
+    const void* beta_ptr;
+    const void* saved_aqk_ptr;
+    const void* saved_akk_ptr;
+    void* q_norm_out;
+    void* k_norm_out;
+    float* q_rstd_out;
+    float* k_rstd_out;
+    float* g_cum_out;
+    std::uint8_t* tape_base;
+    const std::int64_t* d_cu_seqlens;
+    const std::int64_t* d_chunk_offsets;
+    int is_varlen;
+    int per_seq_tokens;
+    int num_sequences;
+    int total_chunks;
+    int Hq;
+    int Hv;
+    int gva;
+    float scale;
+    float l2norm_eps;
+    float sp_beta;
+    float inv_sp_beta;
+    float sp_thresh;
+    float lower_bound;
+    int use_qk_l2norm;
+    int fuse_raw_gate;
+    int g_src_is_bf16;
+    int dt_bias_is_bf16;
+    int safe_gate;
+    int gating_fp32;
+    int fuse_beta_sig;
+    int allow_neg_eig;
+};
+
 struct Stage0Lds {
     union {
         struct {
@@ -246,14 +162,18 @@ struct Stage0Lds {
             Panel32x32<true> kbg_p[4];        // 8,256 B (4 padded 32x32 panels)
             Panel32x32<true> vb_p[4];         // 8,256 B (4 padded 32x32 panels)
         } wu_in;
+        float g_f32[32][129];                 // 16,512 B (0% BC fused raw-gate cumsum!)
     } mat16k;                                 // 16,512 B
     union {
         float l_f32[32][33];                  // 4,224 B (+1 float pad: 0% col bank conflict)
         std::uint16_t akk_bf16[32][32];       // 2,048 B (row-major BF16 Akk)
+        float g_mid[128];                     //   512 B (dead before l_f32/akk_bf16!)
     } sq4k;
-    float g_mid[128];                         //   512 B (cached 0.5*(g_first + g_last))
     float beta[32];                           //   128 B
+    float q_rstd[32];                         //   128 B
+    float k_rstd[32];                         //   128 B
     std::uint32_t cold_w[8];                  //    32 B
+    KdaBwdPrepArgs kargs;                     //   216 B
 };
 static_assert(sizeof(Stage0Lds) <= 21504u, "Stage0Lds must stay <= 21,504 B for 3 CTAs/CU");
 
@@ -268,6 +188,7 @@ __device__ __forceinline__ prim::vec4_fp32 invert_unit_lower_16x16_f32(
         (r == c0 + 1) ? 1.0F : 0.0F,
         (r == c0 + 2) ? 1.0F : 0.0F,
         (r == c0 + 3) ? 1.0F : 0.0F};
+#pragma unroll 1
     for (int k = 0; k < 15; ++k) {
         const int src = (g << 4) | k;
         const float ak0 = prim::bpermute_f32(a[0], src);
@@ -284,88 +205,198 @@ __device__ __forceinline__ prim::vec4_fp32 invert_unit_lower_16x16_f32(
 }
 
 __global__ __launch_bounds__(512, 4)
-void kda_bwd_prep_wu_kernel(
-    const void* q_ptr,
-    const void* k_ptr,
-    const void* v_ptr,
-    const float* g_cum_ptr,
-    const void* beta_ptr,
-    const void* saved_aqk_ptr,
-    const void* saved_akk_ptr,
-    std::uint8_t* tape_base,
-    const std::int64_t* d_cu_seqlens,
-    const std::int64_t* d_chunk_offsets,
-    int is_varlen,
-    int per_seq_tokens,
-    int num_sequences,
-    int total_chunks,
-    int Hq,
-    int Hv,
-    int gva,
-    float scale,
-    int gating_fp32,
-    int fuse_beta_sig,
-    int allow_neg_eig) {
+void kda_bwd_prep_wu_kernel(KdaBwdPrepArgs args) {
 #pragma clang fp contract(off)
     __shared__ Stage0Lds lds;
 
-    const int hv = static_cast<int>(blockIdx.x);
-    const int chunk_id = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    stage_args_to_lds(lds.kargs, args, tid);
+
+    const int hv = prim::readfirstlane(static_cast<int>(blockIdx.x));
+    const int chunk_id = prim::readfirstlane(static_cast<int>(blockIdx.y));
     std::int64_t tok0 = 0;
     int rows = 0, seq = 0, lc = 0, seq_chunks = 0;
-    if (!dev::locate_chunk_span(is_varlen, per_seq_tokens, num_sequences, total_chunks,
-                                d_cu_seqlens, d_chunk_offsets, chunk_id,
+    if (!dev::locate_chunk_span(args.is_varlen, args.per_seq_tokens, args.num_sequences, args.total_chunks,
+                                args.d_cu_seqlens, args.d_chunk_offsets, chunk_id,
                                 tok0, rows, seq, lc, seq_chunks)) {
         return;
     }
 
-    const int tid = static_cast<int>(threadIdx.x);
     const int wave_id = prim::readfirstlane(tid >> 6);
     const int lane = tid & 63;
     const int r = lane & 15;
     const int g = lane >> 4;
-    const int hq = hv / gva;
+    const int Hv = args.Hv;
+    const int Hq = args.Hq;
+    const int gva = args.gva;
+    const int hq = prim::readfirstlane(hv / gva);
+    const bool is_lead_hv = (hv == hq * gva);
 
     const std::size_t tape_slot =
         (static_cast<std::size_t>(chunk_id) * static_cast<std::size_t>(Hv) +
          static_cast<std::size_t>(hv)) * KdaBwdTapeLayout::kStrideBytes;
-    std::uint8_t* tape = tape_base + tape_slot;
+    std::uint8_t* tape = args.tape_base + tape_slot;
 
     const std::size_t qk_tok_stride = static_cast<std::size_t>(Hq) * 128u;
     const std::size_t hv_tok_stride = static_cast<std::size_t>(Hv) * 128u;
     const std::size_t k_head_off = static_cast<std::size_t>(hq) * 128u;
     const std::size_t hv_head_off = static_cast<std::size_t>(hv) * 128u;
 
-    const auto* q_g = dev::as_global_const<std::uint16_t>(q_ptr);
-    const auto* k_g = dev::as_global_const<std::uint16_t>(k_ptr);
-    const auto* v_g = dev::as_global_const<std::uint16_t>(v_ptr);
-    const auto* gc_g = dev::as_global_const<float>(g_cum_ptr);
+    const auto* q_g = dev::as_global_const<std::uint16_t>(args.q_ptr);
+    const auto* k_g = dev::as_global_const<std::uint16_t>(args.k_ptr);
+    const auto* v_g = dev::as_global_const<std::uint16_t>(args.v_ptr);
 
-    const std::size_t g_first_base = static_cast<std::size_t>(tok0) * hv_tok_stride + hv_head_off;
-    const std::size_t g_last_base =
-        static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(rows - 1)) * hv_tok_stride + hv_head_off;
-
-    // Load beta[0..31] + cached g_mid[0..127] in parallel (0 redundant g_first/g_last loads!)
+    // Load beta[0..31] early; if raw gate is NOT fused, cache g_mid[0..127] in parallel.
     if (tid < 32) {
         float b = 0.0F;
         if (tid < rows) {
             const std::int64_t b_idx = (tok0 + static_cast<std::int64_t>(tid)) * static_cast<std::int64_t>(Hv) + hv;
-            b = load_eff_beta_scalar(beta_ptr, b_idx, gating_fp32, fuse_beta_sig, allow_neg_eig);
+            b = load_eff_beta_scalar(
+                args.beta_ptr, b_idx, args.gating_fp32, args.fuse_beta_sig, args.allow_neg_eig);
         }
         lds.beta[tid] = b;
-    } else if (saved_akk_ptr == nullptr && tid >= 64 && tid < 192) {
+        lds.q_rstd[tid] = 1.0F;
+        lds.k_rstd[tid] = 1.0F;
+    } else if (args.fuse_raw_gate == 0 && args.saved_akk_ptr == nullptr && tid >= 64 && tid < 192) {
+        const auto* gc_in = dev::as_global_const<float>(args.g_in_ptr);
+        const std::size_t g_first_base = static_cast<std::size_t>(tok0) * hv_tok_stride + hv_head_off;
+        const std::size_t g_last_base =
+            static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(rows - 1)) * hv_tok_stride + hv_head_off;
         const int d = tid - 64;
-        lds.g_mid[d] = 0.5F * (gc_g[g_first_base + static_cast<std::size_t>(d)] +
-                               gc_g[g_last_base + static_cast<std::size_t>(d)]);
+        lds.sq4k.g_mid[d] = 0.5F * (gc_in[g_first_base + static_cast<std::size_t>(d)] +
+                                    gc_in[g_last_base + static_cast<std::size_t>(d)]);
     }
     prim::wait_lgkmcnt<0, true>();
 
+    // Optional inlined coalesced raw-gate projection + chunk-local base-2 cumsum (0 extra LDS!):
+    // Keeps gv_cached[0..1] directly in registers for Step 1 while burst-writing g_cum_out for Stages 1-3!
+    prim::vec4_fp32 gv_cached[2] = {};
+    const auto* gc_g = dev::as_global_const<float>(
+        (lds_read_arg(lds.kargs.fuse_raw_gate) != 0) ? lds_read_arg(lds.kargs.g_cum_out)
+                                                     : lds_read_arg(lds.kargs.g_in_ptr));
+    if (lds_read_arg(lds.kargs.fuse_raw_gate) != 0) {
+        const void* g_src_p = lds_read_arg(lds.kargs.g_in_ptr);
+        const float* alog_p = lds_read_arg(lds.kargs.a_log_ptr);
+        const void* dt_p = lds_read_arg(lds.kargs.dt_bias_ptr);
+        const bool use_proj = (alog_p != nullptr);
+        const float neg_exp_a =
+            use_proj ? -dev::hw_expf(fminf(dev::as_global_const<float>(alog_p)[hv], 88.0F)) : 0.0F;
+        const int src_bf16 = lds_read_arg(lds.kargs.g_src_is_bf16);
+        const int dt_bf16 = lds_read_arg(lds.kargs.dt_bias_is_bf16);
+        const bool apply_lb =
+            (lds_read_arg(lds.kargs.safe_gate) != 0) && (lds_read_arg(lds.kargs.lower_bound) < 0.0F);
+        const float sp_b = lds_read_arg(lds.kargs.sp_beta);
+        const float inv_sp_b = lds_read_arg(lds.kargs.inv_sp_beta);
+        const float sp_th = lds_read_arg(lds.kargs.sp_thresh);
+        const float lb_val = lds_read_arg(lds.kargs.lower_bound);
+
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = tid + it * 512;
+            const int row = idx >> 5;
+            const int c4 = idx & 31;
+            const int d0 = c4 * 4;
+            prim::vec4_fp32 gl2{0.0F, 0.0F, 0.0F, 0.0F};
+            if (row < rows) {
+                const std::size_t g_off =
+                    static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(row)) * hv_tok_stride +
+                    hv_head_off + static_cast<std::size_t>(d0);
+                prim::vec4_fp32 gr{};
+                if (src_bf16 != 0) {
+                    gr = unpack_bf16x4_f32(u64_to_bf16x4(
+                        gload<std::uint64_t>(dev::as_global_const<std::uint16_t>(g_src_p) + g_off)));
+                } else {
+                    const prim::vec4_uint gu =
+                        gload<prim::vec4_uint>(dev::as_global_const<float>(g_src_p) + g_off);
+                    __builtin_memcpy(&gr, &gu, 16u);
+                }
+                prim::vec4_fp32 dt_v{0.0F, 0.0F, 0.0F, 0.0F};
+                if (use_proj && dt_p != nullptr) {
+                    const std::size_t dt_off = hv_head_off + static_cast<std::size_t>(d0);
+                    if (dt_bf16 != 0) {
+                        dt_v = unpack_bf16x4_f32(u64_to_bf16x4(
+                            gload<std::uint64_t>(dev::as_global_const<std::uint16_t>(dt_p) + dt_off)));
+                    } else {
+                        const prim::vec4_uint du =
+                            gload<prim::vec4_uint>(dev::as_global_const<float>(dt_p) + dt_off);
+                        __builtin_memcpy(&dt_v, &du, 16u);
+                    }
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float gv = gr[j];
+                    if (use_proj) {
+                        gv = neg_exp_a * dev::kda_softplus_f32(gv + dt_v[j], sp_b, inv_sp_b, sp_th);
+                    }
+                    if (apply_lb) {
+                        gv = fmaxf(gv, lb_val);
+                    }
+                    gl2[j] = fmaxf(gv * kLog2E, -320.0F);
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                lds.mat16k.g_f32[row][d0 + j] = gl2[j];
+            }
+            prim::wait_lgkmcnt<0>();
+        }
+        prim::wait_lgkmcnt<0, true>();
+
+        const int t_scan = lane & 31;
+        const int half_scan = lane >> 5;
+        const int col_base = wave_id * 16;
+        const bool need_gmid = (lds_read_arg(lds.kargs.saved_akk_ptr) == nullptr);
+        #pragma unroll 2
+        for (int p = 0; p < 8; ++p) {
+            const int col = col_base + p * 2 + half_scan;
+            const float gc = dev::scan_prefix_32(lds.mat16k.g_f32[t_scan][col], lane);
+            lds.mat16k.g_f32[t_scan][col] = gc;
+            if (need_gmid) {
+                const float gf = prim::bpermute_f32(gc, half_scan * 32);
+                const float gl = prim::bpermute_f32(gc, half_scan * 32 + (rows - 1));
+                if (t_scan == 0) {
+                    lds.sq4k.g_mid[col] = 0.5F * (gf + gl);
+                }
+            }
+            prim::wait_lgkmcnt<0>();
+        }
+        prim::wait_lgkmcnt<0, true>();
+
+        float* g_out_p = lds_read_arg(lds.kargs.g_cum_out);
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = tid + it * 512;
+            const int row = idx >> 5;
+            const int c4 = idx & 31;
+            const int d0 = c4 * 4;
+            const prim::vec4_fp32 gv{
+                lds.mat16k.g_f32[row][d0 + 0], lds.mat16k.g_f32[row][d0 + 1],
+                lds.mat16k.g_f32[row][d0 + 2], lds.mat16k.g_f32[row][d0 + 3]};
+            gv_cached[it] = gv;
+            if (row < rows) {
+                const std::size_t g_off =
+                    static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(row)) * hv_tok_stride +
+                    hv_head_off + static_cast<std::size_t>(d0);
+                prim::vec4_uint gu{};
+                __builtin_memcpy(&gu, &gv, 16u);
+                *dev::as_global_mut<prim::vec4_uint>(g_out_p + g_off) = gu;
+            }
+        }
+        prim::wait_lgkmcnt<0, true>();
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    }
+
+    const int do_l2 = lds_read_arg(lds.kargs.use_qk_l2norm);
+    const float l2_eps = lds_read_arg(lds.kargs.l2norm_eps);
+    const int has_raw_gate = lds_read_arg(lds.kargs.fuse_raw_gate);
     std::uint64_t kbg_u[2] = {0ull, 0ull};
 
     // ------------------------------------------------------------------------
     // Step 1: Load saved Akk/Aqk OR single-pass I3 compute of Akk, Aqk, & kbg_u
-    //         (reads Q, K, g_cum ONCE total across the entire kernel!)
+    //         (inlines Q/K L2Norm FWD & consumes gv_cached in-register!)
     // ------------------------------------------------------------------------
+    const void* saved_akk_ptr = lds_read_arg(lds.kargs.saved_akk_ptr);
+    const void* saved_aqk_ptr = lds_read_arg(lds.kargs.saved_aqk_ptr);
     if (saved_akk_ptr != nullptr && saved_aqk_ptr != nullptr) {
         std::uint64_t raw_aqk = 0ull;
         if (tid < 256) {
@@ -405,35 +436,73 @@ void kda_bwd_prep_wu_kernel(
             *dev::as_global_mut<std::uint64_t>(
                 tape + KdaBwdTapeLayout::kAkkOff + static_cast<std::size_t>(tid) * 8u) = bf16x4_to_u64(pk_comb);
         }
-        // Load K & g_cum once -> kbg_u[0..1]
+        // Load K (and Q on lead hv when USE_QK_L2NORM) + g_cum -> kbg_u[0..1]
         #pragma unroll
         for (int it = 0; it < 2; ++it) {
             const int idx = tid + it * 512;
             const int row = idx >> 5;
             const int c4 = idx & 31;
             const int d0 = c4 * 4;
-            if (row < rows) {
+            const bool valid_r = (row < rows);
+            const std::size_t r_tok = static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(valid_r ? row : 0));
+            const std::size_t k_off_e = r_tok * qk_tok_stride + k_head_off + static_cast<std::size_t>(d0);
+            prim::vec4_fp32 kv{0.0F, 0.0F, 0.0F, 0.0F};
+            prim::vec4_fp32 qv{0.0F, 0.0F, 0.0F, 0.0F};
+            if (valid_r) {
+                kv = unpack_bf16x4_f32(u64_to_bf16x4(gload<std::uint64_t>(k_g + k_off_e)));
+                if (do_l2 != 0 && is_lead_hv) {
+                    qv = unpack_bf16x4_f32(u64_to_bf16x4(gload<std::uint64_t>(q_g + k_off_e)));
+                }
+            }
+            if (do_l2 != 0) {
+                const float sk = prim::warp_sum_32(
+                    fmaf(kv[0], kv[0], fmaf(kv[1], kv[1], fmaf(kv[2], kv[2], kv[3] * kv[3]))));
+                const float rk = dev::kda_rsqrt_exact(sk + l2_eps);
+                const prim::vec4_bf16 kb = pack_f32x4_bf16_fast(
+                    prim::vec4_fp32{kv[0] * rk, kv[1] * rk, kv[2] * rk, kv[3] * rk});
+                kv = unpack_bf16x4_f32(kb);
+                if (is_lead_hv) {
+                    const float sq = prim::warp_sum_32(
+                        fmaf(qv[0], qv[0], fmaf(qv[1], qv[1], fmaf(qv[2], qv[2], qv[3] * qv[3]))));
+                    const float rq = dev::kda_rsqrt_exact(sq + l2_eps);
+                    const prim::vec4_bf16 qb = pack_f32x4_bf16_fast(
+                        prim::vec4_fp32{qv[0] * rq, qv[1] * rq, qv[2] * rq, qv[3] * rq});
+                    if (valid_r) {
+                        *dev::as_global_mut<std::uint64_t>(
+                            static_cast<std::uint16_t*>(lds_read_arg(lds.kargs.q_norm_out)) + k_off_e) =
+                            bf16x4_to_u64(qb);
+                        *dev::as_global_mut<std::uint64_t>(
+                            static_cast<std::uint16_t*>(lds_read_arg(lds.kargs.k_norm_out)) + k_off_e) =
+                            bf16x4_to_u64(kb);
+                        if (c4 == 0) {
+                            const std::size_t rstd_idx = r_tok * static_cast<std::size_t>(Hq) + static_cast<std::size_t>(hq);
+                            dev::as_global_mut<float>(lds_read_arg(lds.kargs.q_rstd_out))[rstd_idx] = rq;
+                            dev::as_global_mut<float>(lds_read_arg(lds.kargs.k_rstd_out))[rstd_idx] = rk;
+                        }
+                    }
+                }
+            }
+            if (valid_r) {
                 const float beta_r = lds.beta[row];
-                const std::size_t k_off_e =
-                    static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(row)) * qk_tok_stride +
-                    k_head_off + static_cast<std::size_t>(d0);
-                const std::size_t g_off_e =
-                    static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(row)) * hv_tok_stride +
-                    hv_head_off + static_cast<std::size_t>(d0);
-                const prim::vec4_fp32 kv = unpack_bf16x4_f32(u64_to_bf16x4(gload<std::uint64_t>(k_g + k_off_e)));
-                const prim::vec4_uint gv_u = gload<prim::vec4_uint>(gc_g + g_off_e);
-                prim::vec4_fp32 gv{}, kbg_f{};
-                __builtin_memcpy(&gv, &gv_u, 16u);
+                prim::vec4_fp32 gv = gv_cached[it];
+                if (has_raw_gate == 0) {
+                    const std::size_t g_off_e = r_tok * hv_tok_stride + hv_head_off + static_cast<std::size_t>(d0);
+                    const prim::vec4_uint gv_u = gload<prim::vec4_uint>(gc_g + g_off_e);
+                    __builtin_memcpy(&gv, &gv_u, 16u);
+                }
+                prim::vec4_fp32 kbg_f{};
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     kbg_f[j] = (beta_r * kv[j]) * dev::hw_exp2_f32(gv[j]);
                 }
                 kbg_u[it] = bf16x4_to_u64(pack_f32x4_bf16_fast(kbg_f));
             }
+            prim::wait_lgkmcnt<0>();
         }
         prim::wait_lgkmcnt<0, true>();
     } else {
-        // I3 single-pass load of K, Q, g_cum -> K_pos, K_neg, qp_u[2], and kbg_u[2]!
+        // I3 single-pass load of K, Q (+ optional inlined L2Norm FWD & cached g_cum) -> K_pos, K_neg, qp_u[2], kbg_u[2]!
+        const float scale = lds_read_arg(lds.kargs.scale);
         std::uint64_t qp_u[2] = {0ull, 0ull};
         std::uint32_t local_cold = 0u;
         #pragma unroll
@@ -442,26 +511,63 @@ void kda_bwd_prep_wu_kernel(
             const int row = idx >> 5;
             const int c4 = idx & 31;
             const int d0 = c4 * 4;
+            const bool valid_r = (row < rows);
+            const std::size_t r_tok = static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(valid_r ? row : 0));
+            const std::size_t qk_off_e = r_tok * qk_tok_stride + k_head_off + static_cast<std::size_t>(d0);
             prim::vec4_bf16 kp_b{0u, 0u, 0u, 0u};
             prim::vec4_bf16 kn_b{0u, 0u, 0u, 0u};
-            if (row < rows) {
+            prim::vec4_fp32 kv{0.0F, 0.0F, 0.0F, 0.0F};
+            prim::vec4_fp32 qv{0.0F, 0.0F, 0.0F, 0.0F};
+            if (valid_r) {
+                kv = unpack_bf16x4_f32(u64_to_bf16x4(gload<std::uint64_t>(k_g + qk_off_e)));
+                qv = unpack_bf16x4_f32(u64_to_bf16x4(gload<std::uint64_t>(q_g + qk_off_e)));
+            }
+            if (do_l2 != 0) {
+                const float sq = prim::warp_sum_32(
+                    fmaf(qv[0], qv[0], fmaf(qv[1], qv[1], fmaf(qv[2], qv[2], qv[3] * qv[3]))));
+                const float sk = prim::warp_sum_32(
+                    fmaf(kv[0], kv[0], fmaf(kv[1], kv[1], fmaf(kv[2], kv[2], kv[3] * kv[3]))));
+                const float rq = dev::kda_rsqrt_exact(sq + l2_eps);
+                const float rk = dev::kda_rsqrt_exact(sk + l2_eps);
+                const prim::vec4_bf16 qb = pack_f32x4_bf16_fast(
+                    prim::vec4_fp32{qv[0] * rq, qv[1] * rq, qv[2] * rq, qv[3] * rq});
+                const prim::vec4_bf16 kb = pack_f32x4_bf16_fast(
+                    prim::vec4_fp32{kv[0] * rk, kv[1] * rk, kv[2] * rk, kv[3] * rk});
+                qv = unpack_bf16x4_f32(qb);
+                kv = unpack_bf16x4_f32(kb);
+                if (valid_r) {
+                    if (c4 == 0) {
+                        lds.q_rstd[row] = rq;
+                        lds.k_rstd[row] = rk;
+                    }
+                    if (is_lead_hv) {
+                        *dev::as_global_mut<std::uint64_t>(
+                            static_cast<std::uint16_t*>(lds_read_arg(lds.kargs.q_norm_out)) + qk_off_e) =
+                            bf16x4_to_u64(qb);
+                        *dev::as_global_mut<std::uint64_t>(
+                            static_cast<std::uint16_t*>(lds_read_arg(lds.kargs.k_norm_out)) + qk_off_e) =
+                            bf16x4_to_u64(kb);
+                        if (c4 == 0) {
+                            const std::size_t rstd_idx = r_tok * static_cast<std::size_t>(Hq) + static_cast<std::size_t>(hq);
+                            dev::as_global_mut<float>(lds_read_arg(lds.kargs.q_rstd_out))[rstd_idx] = rq;
+                            dev::as_global_mut<float>(lds_read_arg(lds.kargs.k_rstd_out))[rstd_idx] = rk;
+                        }
+                    }
+                }
+            }
+            if (valid_r) {
                 const float beta_r = lds.beta[row];
-                const std::size_t qk_off_e =
-                    static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(row)) * qk_tok_stride +
-                    k_head_off + static_cast<std::size_t>(d0);
-                const std::size_t g_off_e =
-                    static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(row)) * hv_tok_stride +
-                    hv_head_off + static_cast<std::size_t>(d0);
-
-                const prim::vec4_fp32 kv = unpack_bf16x4_f32(u64_to_bf16x4(gload<std::uint64_t>(k_g + qk_off_e)));
-                const prim::vec4_fp32 qv = unpack_bf16x4_f32(u64_to_bf16x4(gload<std::uint64_t>(q_g + qk_off_e)));
-                const prim::vec4_uint gv_u = gload<prim::vec4_uint>(gc_g + g_off_e);
-                prim::vec4_fp32 gv{}, kp_f{}, kn_f{}, qp_f{}, kbg_f{};
-                __builtin_memcpy(&gv, &gv_u, 16u);
+                prim::vec4_fp32 gv = gv_cached[it];
+                if (has_raw_gate == 0) {
+                    const std::size_t g_off_e = r_tok * hv_tok_stride + hv_head_off + static_cast<std::size_t>(d0);
+                    const prim::vec4_uint gv_u = gload<prim::vec4_uint>(gc_g + g_off_e);
+                    __builtin_memcpy(&gv, &gv_u, 16u);
+                }
+                prim::vec4_fp32 kp_f{}, kn_f{}, qp_f{}, kbg_f{};
 
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float mid = lds.g_mid[d0 + j];
+                    const float mid = lds.sq4k.g_mid[d0 + j];
                     const float dg = gv[j] - mid;
                     const float ep = dev::hw_exp2_f32(dg);
                     const float em = rcp_f32_hw(ep);
@@ -485,6 +591,7 @@ void kda_bwd_prep_wu_kernel(
             const int sw = swiz128_u64(row, c4);
             lds.mat16k.l_in.kpos_u64[sw] = bf16x4_to_u64(kp_b);
             lds.mat16k.l_in.kneg_u64[sw] = bf16x4_to_u64(kn_b);
+            prim::wait_lgkmcnt<0>();
         }
 
         const std::uint32_t w_cold = (__ballot(local_cold != 0u) != 0ull) ? 1u : 0u;
@@ -504,6 +611,7 @@ void kda_bwd_prep_wu_kernel(
                     const int c4 = kt * 4 + g;
                     const prim::vec4_bf16 a = u64_to_bf16x4(lds.mat16k.l_in.kpos_u64[swiz128_u64(rb + r, c4)]);
                     const prim::vec4_bf16 b = u64_to_bf16x4(lds.mat16k.l_in.kneg_u64[swiz128_u64(cb + r, c4)]);
+                    if (kt == 3) prim::wait_lgkmcnt<0>();
                     acc = dev::mmac_bf16(a, b, acc);
                 }
                 const prim::vec4_fp32 lc_f = dev::mmac_to_contig_f32x4(acc, r, g);
@@ -561,6 +669,7 @@ void kda_bwd_prep_wu_kernel(
                     const int c4 = kt * 4 + g;
                     const prim::vec4_bf16 a = u64_to_bf16x4(lds.mat16k.l_in.kpos_u64[swiz128_u64(rb_q + r, c4)]);
                     const prim::vec4_bf16 b = u64_to_bf16x4(lds.mat16k.l_in.kneg_u64[swiz128_u64(cb_q + r, c4)]);
+                    if (kt == 3) prim::wait_lgkmcnt<0>();
                     qk_acc = dev::mmac_bf16(a, b, qk_acc);
                 }
                 aqk_b = pack_f32x4_bf16_fast(dev::mmac_to_contig_f32x4(qk_acc, r, g));
@@ -631,9 +740,15 @@ void kda_bwd_prep_wu_kernel(
                     const std::size_t gj_off =
                         static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(j)) * hv_tok_stride + hv_head_off;
                     float s = 0.0F;
+                    const float rk_i = lds.k_rstd[i];
+                    const float rk_j = lds.k_rstd[j];
                     for (int d = 0; d < 128; ++d) {
-                        const float ki = prim::bf16_to_f32(k_g[ki_off + static_cast<std::size_t>(d)]);
-                        const float kj = prim::bf16_to_f32(k_g[kj_off + static_cast<std::size_t>(d)]);
+                        float ki = prim::bf16_to_f32(k_g[ki_off + static_cast<std::size_t>(d)]);
+                        float kj = prim::bf16_to_f32(k_g[kj_off + static_cast<std::size_t>(d)]);
+                        if (do_l2 != 0) {
+                            ki = prim::bf16_to_f32(prim::f32_to_bf16_fast(ki * rk_i));
+                            kj = prim::bf16_to_f32(prim::f32_to_bf16_fast(kj * rk_j));
+                        }
                         const float dg = gc_g[gi_off + static_cast<std::size_t>(d)] -
                                          gc_g[gj_off + static_cast<std::size_t>(d)];
                         s = fmaf(ki * kj, dev::hw_exp2_f32(dg), s);
@@ -707,9 +822,15 @@ void kda_bwd_prep_wu_kernel(
                         const std::size_t gj_off =
                             static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(j)) * hv_tok_stride + hv_head_off;
                         float s = 0.0F;
+                        const float rq_i = lds.q_rstd[i];
+                        const float rk_j = lds.k_rstd[j];
                         for (int d = 0; d < 128; ++d) {
-                            const float qi = prim::bf16_to_f32(q_g[qi_off + static_cast<std::size_t>(d)]);
-                            const float kj = prim::bf16_to_f32(k_g[kj_off + static_cast<std::size_t>(d)]);
+                            float qi = prim::bf16_to_f32(q_g[qi_off + static_cast<std::size_t>(d)]);
+                            float kj = prim::bf16_to_f32(k_g[kj_off + static_cast<std::size_t>(d)]);
+                            if (do_l2 != 0) {
+                                qi = prim::bf16_to_f32(prim::f32_to_bf16_fast(qi * rq_i));
+                                kj = prim::bf16_to_f32(prim::f32_to_bf16_fast(kj * rk_j));
+                            }
                             const float dg = gc_g[gi_off + static_cast<std::size_t>(d)] -
                                              gc_g[gj_off + static_cast<std::size_t>(d)];
                             s = fmaf(qi * kj, dev::hw_exp2_f32(dg), s);
@@ -754,6 +875,7 @@ void kda_bwd_prep_wu_kernel(
         }
         *reinterpret_cast<std::uint64_t*>(&lds.mat16k.wu_in.kbg_p[panel].d[row][col_in_p]) = kbg_u[it];
         *reinterpret_cast<std::uint64_t*>(&lds.mat16k.wu_in.vb_p[panel].d[row][col_in_p]) = vb_u;
+        prim::wait_lgkmcnt<0>();
     }
     prim::wait_lgkmcnt<0, true>();
 
@@ -925,23 +1047,24 @@ void kda_bwd_fullh_y_kernel(
 }
 
 // ============================================================================
-// Stage 1b: Split-V Forward Replay State Scan (SV=4 [32], SV=2 [64], SV=1 [128])
+// Stage 1b: CU-Aware Split-V Forward Replay State Scan (SV=8/4/2/1 [16/32/64/128])
 // Grid: (S * Hv, 128 / VSub), Block: 256 (VSub<=64) or 512 (VSub=128)
 // ============================================================================
 template <int VSub>
 struct Stage1Lds {
-    static_assert(VSub == 32 || VSub == 64 || VSub == 128);
+    static_assert(VSub == 16 || VSub == 32 || VSub == 64 || VSub == 128);
     union {
         std::uint64_t w_u64[32 * 32];             // 8 KiB (swiz128_u64)
         Panel32x32<VSub == 128> kg_p[4];          // 8,192 B (VSub<=64) or 8,256 B (VSub=128)
     } work8k;
     union {
-        float y_part[VSub == 32 ? 32 : 1][32];    // 4 KiB (VSub=32 XOR-swizzled, 12,800 B -> 5blk/20w!)
-        Panel32x32<VSub == 128> y_p[VSub / 32];   // 2, 4, or 8.25 KiB
+        float y_part[VSub <= 32 ? 32 : 1][VSub == 16 ? 49 : 32]; // 6,272 B (VSub=16) or 4 KiB (VSub=32)
+        Panel32x32<VSub == 128> y_p[VSub < 32 ? 1 : (VSub / 32)];
     } y4k;
     float exp_g_last[128];                        // 512 B
 };
-static_assert(sizeof(Stage1Lds<32>) <= 12800u && sizeof(Stage1Lds<64>) <= 12800u && sizeof(Stage1Lds<128>) <= 21504u);
+static_assert(sizeof(Stage1Lds<16>) <= 16384u && sizeof(Stage1Lds<32>) <= 12800u &&
+              sizeof(Stage1Lds<64>) <= 12800u && sizeof(Stage1Lds<128>) <= 21504u);
 
 template <int VSub>
 __global__ __launch_bounds__((VSub == 128 ? 512 : 256), (VSub == 128 ? 4 : 3))
@@ -964,33 +1087,41 @@ void kda_bwd_replay_state_kernel(
     constexpr int kThreads = (VSub == 128) ? 512 : 256;
     constexpr int kLoadIters = 1024 / kThreads;  // 2 for VSub=128, 4 for VSub<=64
 
-    const int seq_hv = prim::readfirstlane(static_cast<int>(blockIdx.x));
-    const int vs = prim::readfirstlane(static_cast<int>(blockIdx.y));
-    const int seq = prim::readfirstlane(seq_hv / Hv);
+    const std::uint32_t seq_hv_u = prim::readfirstlane_u32(static_cast<std::uint32_t>(blockIdx.x));
+    const std::uint32_t vs_u = prim::readfirstlane_u32(static_cast<std::uint32_t>(blockIdx.y));
+    const int seq_hv = static_cast<int>(seq_hv_u);
+    const int seq = static_cast<int>(prim::readfirstlane_u32(seq_hv_u / static_cast<std::uint32_t>(Hv)));
     const int hv = prim::readfirstlane(seq_hv - seq * Hv);
-    const int hq = prim::readfirstlane(hv / gva);
+    const int hq = static_cast<int>(prim::readfirstlane_u32(
+        static_cast<std::uint32_t>(hv) / static_cast<std::uint32_t>(gva)));
 
     const KdaBwdSeqSpan sp = locate_seq_span(is_varlen, per_seq_tokens, d_cu_seqlens, d_chunk_offsets, seq);
     if (sp.seq_chunks <= 0) return;
 
     const int tid = static_cast<int>(threadIdx.x);
-    const int wave_id = prim::readfirstlane(tid >> 6);
+    const std::uint32_t wave_u = prim::readfirstlane_u32(static_cast<std::uint32_t>(tid) >> 6u);
+    const int wave_id = static_cast<int>(wave_u);
     const int lane = tid & 63;
     const int r = lane & 15;
     const int g = lane >> 4;
     //   VSub=128: 8 waves own 8x16_V cols x ALL 128_K (KTiles=8, k_off=0)
     //   VSub=64:  4 waves own 4x16_V cols x ALL 128_K (KTiles=8, k_off=0)
     //   VSub=32:  w_v=wave_id&1 owns 16_V cols, w_k=wave_id>>1 owns 64_K (KTiles=4, k_off=w_k*64)
-    constexpr int kKTiles = (VSub == 32) ? 4 : 8;
-    const int w_v = prim::readfirstlane((VSub == 32) ? (wave_id & 1) : wave_id);
-    const int w_k = prim::readfirstlane((VSub == 32) ? (wave_id >> 1) : 0);
-    const int k_tile_off = w_k * 4;
+    //   VSub=16:  w_v=0 owns 16_V cols, w_k=wave_id owns 32_K (KTiles=2, k_off=w_k*32)
+    constexpr int kKTiles = (VSub == 16) ? 2 : ((VSub == 32) ? 4 : 8);
+    const std::uint32_t w_v_u = (VSub == 16) ? 0u : ((VSub == 32) ? (wave_u & 1u) : wave_u);
+    const std::uint32_t w_k_u = (VSub == 16) ? wave_u : ((VSub == 32) ? (wave_u >> 1u) : 0u);
+    const int w_v = static_cast<int>(w_v_u);
+    const int w_k = static_cast<int>(w_k_u);
+    const int k_tile_off = w_k * kKTiles;
     const int k_base_w = k_tile_off * 16;
-    const int v_base_cta = vs * VSub;
-    const int v_base_w = v_base_cta + w_v * 16;
-    const int vp_w = prim::readfirstlane(v_base_w >> 5);
-    const int vh_w = prim::readfirstlane((v_base_w >> 4) & 1);
-    const int lp_w = prim::readfirstlane((VSub == 32) ? 0 : (w_v >> 1));
+    const std::uint32_t v_base_cta_u = vs_u * static_cast<std::uint32_t>(VSub);
+    const std::uint32_t v_base_w_u = v_base_cta_u + w_v_u * 16u;
+    const int v_base_w = static_cast<int>(v_base_w_u);
+    const int vp_w = static_cast<int>(prim::readfirstlane_u32(v_base_w_u >> 5u));
+    const int vh_w = static_cast<int>(prim::readfirstlane_u32((v_base_w_u >> 4u) & 1u));
+    const int lds_vh_w = (VSub == 16) ? 0 : vh_w;
+    const int lp_w = static_cast<int>((VSub <= 32) ? 0u : (w_v_u >> 1u));
 
     // Load initial H^T into FP32 registers
     const void* h0_head = nullptr;
@@ -1065,7 +1196,28 @@ void kda_bwd_replay_state_kernel(
         prim::vec4_fp32 wh0_c = dev::mmac_to_contig_f32x4(wh0, r, g);
         prim::vec4_fp32 wh1_c = dev::mmac_to_contig_f32x4(wh1, r, g);
 
-        if constexpr (VSub == 32) {
+        if constexpr (VSub == 16) {
+            if (w_k != 0) {
+                const int col0 = (w_k - 1) * 16 + g * 4;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    lds.y4k.y_part[r][col0 + j] = wh0_c[j];
+                    lds.y4k.y_part[16 + r][col0 + j] = wh1_c[j];
+                }
+            }
+            prim::wait_lgkmcnt<0, true>();
+            if (w_k == 0) {
+                const int c0 = g * 4;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    wh0_c[j] = (wh0_c[j] + lds.y4k.y_part[r][c0 + j]) +
+                               (lds.y4k.y_part[r][16 + c0 + j] + lds.y4k.y_part[r][32 + c0 + j]);
+                    wh1_c[j] = (wh1_c[j] + lds.y4k.y_part[16 + r][c0 + j]) +
+                               (lds.y4k.y_part[16 + r][16 + c0 + j] + lds.y4k.y_part[16 + r][32 + c0 + j]);
+                }
+            }
+            prim::wait_lgkmcnt<0, true>();
+        } else if constexpr (VSub == 32) {
             // 2-wave K-split reduction via zero-byte XOR-swizzled y_part [32, 32] FP32 (0% BC, 5blk/20w!)
             if (w_k != 0) {
                 const int col0 = w_v * 16 + g * 4;
@@ -1114,8 +1266,8 @@ void kda_bwd_replay_state_kernel(
             *dev::as_global_mut<std::uint64_t>(y_panel + off0) = y0_u;
             *dev::as_global_mut<std::uint64_t>(y_panel + off1) = y1_u;
 
-            *reinterpret_cast<std::uint64_t*>(&lds.y4k.y_p[lp_w].d[r][vh_w * 16 + g * 4]) = y0_u;
-            *reinterpret_cast<std::uint64_t*>(&lds.y4k.y_p[lp_w].d[16 + r][vh_w * 16 + g * 4]) = y1_u;
+            *reinterpret_cast<std::uint64_t*>(&lds.y4k.y_p[lp_w].d[r][lds_vh_w * 16 + g * 4]) = y0_u;
+            *reinterpret_cast<std::uint64_t*>(&lds.y4k.y_p[lp_w].d[16 + r][lds_vh_w * 16 + g * 4]) = y1_u;
         }
 
         // 3. Advance H^T = exp2(g_last) * H^T + Y^T @ Kg (skip on final chunk!)
@@ -1164,8 +1316,8 @@ void kda_bwd_replay_state_kernel(
             // Read Y^T (2x16_T slices) via ds_read_m32x16_bf16
             const prim::Bf16x8 yt0 = prim::ds_read_m32x16_bf16(&lds.y4k.y_p[lp_w].d[0][0] + lane * 8);
             const prim::Bf16x8 yt1 = prim::ds_read_m32x16_bf16(&lds.y4k.y_p[lp_w].d[16][0] + lane * 8);
-            const prim::vec4_bf16 ya0 = select_bf16x4_half(yt0, vh_w);
-            const prim::vec4_bf16 ya1 = select_bf16x4_half(yt1, vh_w);
+            const prim::vec4_bf16 ya0 = select_bf16x4_half(yt0, lds_vh_w);
+            const prim::vec4_bf16 ya1 = select_bf16x4_half(yt1, lds_vh_w);
 
             // Decay H^T and accumulate Y^T @ Kg
             #pragma unroll
@@ -1240,14 +1392,14 @@ struct Stage2Meta {
 
 template <int VSub>
 struct Stage2Lds {
-    static_assert(VSub == 32 || VSub == 64 || VSub == 128);
+    static_assert(VSub == 16 || VSub == 32 || VSub == 64 || VSub == 128);
     union {
         std::uint64_t mat_u64[32 * 32];             // 8 KiB (swiz128_u64: Kg)
         Panel32x32<VSub == 128> mat_p[4];           // 8,192 B or 8,256 B (-K_bg / Qg)
     } k8k;
     union {
-        float dy_part[VSub == 32 ? 32 : 1][33];     // 4,224 B (VSub=32 K-split reduction, 0% BC)
-        Panel32x32<VSub == 128> v_p[VSub / 32];     // 2, 4, or 8.25 KiB (dO -> dY -> dZ)
+        float dy_part[VSub <= 32 ? 32 : 1][VSub == 16 ? 49 : 33]; // 6,272 B (VSub=16) or 4,224 B (VSub=32)
+        Panel32x32<VSub == 128> v_p[VSub < 32 ? 1 : (VSub / 32)];
     } v8k;
     std::uint16_t sq32[32][32];                     // 2 KiB (Aqk -> Akk, row-major BF16)
     float exp_g_last[128];                          // 512 B
@@ -1255,7 +1407,8 @@ struct Stage2Lds {
     KdaBwdRevArgs kargs;                            // 136 B
     Stage2Meta meta;                                //  48 B
 };
-static_assert(sizeof(Stage2Lds<32>) <= 21504u && sizeof(Stage2Lds<64>) <= 21504u && sizeof(Stage2Lds<128>) <= 21504u);
+static_assert(sizeof(Stage2Lds<16>) <= 21504u && sizeof(Stage2Lds<32>) <= 21504u &&
+              sizeof(Stage2Lds<64>) <= 21504u && sizeof(Stage2Lds<128>) <= 21504u);
 
 template <int VSub>
 __global__ __launch_bounds__((VSub == 128 ? 512 : 256), (VSub == 128 ? 4 : 3))
@@ -1301,16 +1454,17 @@ void kda_bwd_rev_state_kernel(KdaBwdRevArgs args) {
     const int r = lane & 15;
     const int g = lane >> 4;
 
-    constexpr int kKTiles = (VSub == 32) ? 4 : 8;
-    const int w_v = prim::readfirstlane((VSub == 32) ? (wave_id & 1) : wave_id);
-    const int w_k = prim::readfirstlane((VSub == 32) ? (wave_id >> 1) : 0);
-    const int k_tile_off = w_k * 4;
+    constexpr int kKTiles = (VSub == 16) ? 2 : ((VSub == 32) ? 4 : 8);
+    const int w_v = prim::readfirstlane((VSub == 16) ? 0 : ((VSub == 32) ? (wave_id & 1) : wave_id));
+    const int w_k = prim::readfirstlane((VSub == 16) ? wave_id : ((VSub == 32) ? (wave_id >> 1) : 0));
+    const int k_tile_off = w_k * kKTiles;
     const int k_base_w = k_tile_off * 16;
     const int v_base_cta = lds_read_arg(lds.meta.vs) * VSub;
     const int v_base_w = v_base_cta + w_v * 16;
     const int vp_w = prim::readfirstlane(v_base_w >> 5);
     const int vh_w = prim::readfirstlane((v_base_w >> 4) & 1);
-    const int lp_w = prim::readfirstlane((VSub == 32) ? 0 : (w_v >> 1));
+    const int lds_vh_w = prim::readfirstlane((VSub == 16) ? 0 : vh_w);
+    const int lp_w = prim::readfirstlane((VSub <= 32) ? 0 : (w_v >> 1));
 
     // Initialize dH^T from dht_ptr or 0
     prim::vec4_fp32 dht[kKTiles];
@@ -1470,8 +1624,8 @@ void kda_bwd_rev_state_kernel(KdaBwdRevArgs args) {
         // 2. dY = Aqk^T @ dO + Kg @ dH (retain doa0, doa1 = dO^T in 4 VGPRs for Step 5b!)
         const prim::Bf16x8 do0_all = prim::ds_read_m32x16_bf16(&lds.v8k.v_p[lp_w].d[0][0] + lane * 8);
         const prim::Bf16x8 do1_all = prim::ds_read_m32x16_bf16(&lds.v8k.v_p[lp_w].d[16][0] + lane * 8);
-        const prim::vec4_bf16 doa0 = select_bf16x4_half(do0_all, vh_w);
-        const prim::vec4_bf16 doa1 = select_bf16x4_half(do1_all, vh_w);
+        const prim::vec4_bf16 doa0 = select_bf16x4_half(do0_all, lds_vh_w);
+        const prim::vec4_bf16 doa1 = select_bf16x4_half(do1_all, lds_vh_w);
 
         prim::vec4_fp32 dy0{0.0F, 0.0F, 0.0F, 0.0F};
         prim::vec4_fp32 dy1{0.0F, 0.0F, 0.0F, 0.0F};
@@ -1499,7 +1653,28 @@ void kda_bwd_rev_state_kernel(KdaBwdRevArgs args) {
 
         // Barrier so all waves finish reading Aqk (sq32) & dO (v8k) before overwriting!
         prim::wait_lgkmcnt<0, true>();
-        if constexpr (VSub == 32) {
+        if constexpr (VSub == 16) {
+            if (w_k != 0) {
+                const int col0 = (w_k - 1) * 16 + g * 4;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    lds.v8k.dy_part[r][col0 + j] = dy0_c[j];
+                    lds.v8k.dy_part[16 + r][col0 + j] = dy1_c[j];
+                }
+            }
+            prim::wait_lgkmcnt<0, true>();
+            if (w_k == 0) {
+                const int c0 = g * 4;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    dy0_c[j] = (dy0_c[j] + lds.v8k.dy_part[r][c0 + j]) +
+                               (lds.v8k.dy_part[r][16 + c0 + j] + lds.v8k.dy_part[r][32 + c0 + j]);
+                    dy1_c[j] = (dy1_c[j] + lds.v8k.dy_part[16 + r][c0 + j]) +
+                               (lds.v8k.dy_part[16 + r][16 + c0 + j] + lds.v8k.dy_part[16 + r][32 + c0 + j]);
+                }
+            }
+            prim::wait_lgkmcnt<0, true>();
+        } else if constexpr (VSub == 32) {
             if (w_k != 0) {
                 const int col0 = w_v * 16 + g * 4;
                 #pragma unroll
@@ -1554,9 +1729,9 @@ void kda_bwd_rev_state_kernel(KdaBwdRevArgs args) {
                 dy0_c[j] = dev::f32_mask(m0, dy0_c[j]);
                 dy1_c[j] = dev::f32_mask(m1, dy1_c[j]);
             }
-            *reinterpret_cast<std::uint64_t*>(&lds.v8k.v_p[lp_w].d[r][vh_w * 16 + g * 4]) =
+            *reinterpret_cast<std::uint64_t*>(&lds.v8k.v_p[lp_w].d[r][lds_vh_w * 16 + g * 4]) =
                 bf16x4_to_u64(pack_f32x4_bf16_fast(dy0_c));
-            *reinterpret_cast<std::uint64_t*>(&lds.v8k.v_p[lp_w].d[16 + r][vh_w * 16 + g * 4]) =
+            *reinterpret_cast<std::uint64_t*>(&lds.v8k.v_p[lp_w].d[16 + r][lds_vh_w * 16 + g * 4]) =
                 bf16x4_to_u64(pack_f32x4_bf16_fast(dy1_c));
         }
         prim::wait_lgkmcnt<0, true>();
@@ -1568,8 +1743,8 @@ void kda_bwd_rev_state_kernel(KdaBwdRevArgs args) {
             const prim::Bf16x8 akk_t1 = prim::ds_read_m32x16_bf16(&lds.sq32[16][0] + lane * 8);
             const prim::Bf16x8 dym0 = prim::ds_read_m32x16_bf16(&lds.v8k.v_p[lp_w].d[0][0] + lane * 8);
             const prim::Bf16x8 dym1 = prim::ds_read_m32x16_bf16(&lds.v8k.v_p[lp_w].d[16][0] + lane * 8);
-            const prim::vec4_bf16 dy0_h = select_bf16x4_half(dym0, vh_w);
-            const prim::vec4_bf16 dy1_h = select_bf16x4_half(dym1, vh_w);
+            const prim::vec4_bf16 dy0_h = select_bf16x4_half(dym0, lds_vh_w);
+            const prim::vec4_bf16 dy1_h = select_bf16x4_half(dym1, lds_vh_w);
             const prim::vec4_fp32 z4{0.0F, 0.0F, 0.0F, 0.0F};
             prim::vec4_fp32 dz0 = dev::mmac_bf16(akk_t0.b16x4[0], dy0_h, z4);
             dz0 = dev::mmac_bf16(akk_t1.b16x4[0], dy1_h, dz0);
@@ -1622,8 +1797,8 @@ void kda_bwd_rev_state_kernel(KdaBwdRevArgs args) {
         // 5. Update dH^T_prev = exp2(g_last) * dH^T - dZ^T @ K_bg + dO^T @ Qg
         if (lc > 0 || lds_read_arg(lds.kargs.dh0_ptr) != nullptr) {
             if (w_k == 0) {
-                *reinterpret_cast<std::uint64_t*>(&lds.v8k.v_p[lp_w].d[r][vh_w * 16 + g * 4]) = dz0_u;
-                *reinterpret_cast<std::uint64_t*>(&lds.v8k.v_p[lp_w].d[16 + r][vh_w * 16 + g * 4]) = dz1_u;
+                *reinterpret_cast<std::uint64_t*>(&lds.v8k.v_p[lp_w].d[r][lds_vh_w * 16 + g * 4]) = dz0_u;
+                *reinterpret_cast<std::uint64_t*>(&lds.v8k.v_p[lp_w].d[16 + r][lds_vh_w * 16 + g * 4]) = dz1_u;
             }
             std::uint64_t qg_saved[kLoadIters] = {};
             if constexpr (VSub == 128) {
@@ -1696,8 +1871,8 @@ void kda_bwd_rev_state_kernel(KdaBwdRevArgs args) {
 
             const prim::Bf16x8 dzt0 = prim::ds_read_m32x16_bf16(&lds.v8k.v_p[lp_w].d[0][0] + lane * 8);
             const prim::Bf16x8 dzt1 = prim::ds_read_m32x16_bf16(&lds.v8k.v_p[lp_w].d[16][0] + lane * 8);
-            const prim::vec4_bf16 dza0 = select_bf16x4_half(dzt0, vh_w);
-            const prim::vec4_bf16 dza1 = select_bf16x4_half(dzt1, vh_w);
+            const prim::vec4_bf16 dza0 = select_bf16x4_half(dzt0, lds_vh_w);
+            const prim::vec4_bf16 dza1 = select_bf16x4_half(dzt1, lds_vh_w);
 
             #pragma unroll
             for (int kp_loc = 0; kp_loc < kKTiles / 2; ++kp_loc) {
@@ -1780,6 +1955,8 @@ struct KdaBwdEpiArgs {
     const float* g_cum_ptr;
     const void* beta_ptr;
     const void* dout_ptr;
+    const float* q_rstd_ptr;
+    const float* k_rstd_ptr;
     const std::uint8_t* tape_base;
     void* dq_ptr;
     void* dk_ptr;
@@ -1833,9 +2010,10 @@ struct Stage3Lds {
     float dbeta_v[32];                           // 128 B
     float dbeta_k[8][32];                        // 1024 B
     float beta[32];                              // 128 B
+    float beta_mult[32];                         // 128 B (inlined FUSE_BETA_SIGMOID / ALLOW_NEG_EIGVAL VJP!)
     float lt_k[128];                             // 512 B
     std::uint32_t cold_w[8];                     //  32 B
-    KdaBwdEpiArgs kargs;                         // 160 B
+    KdaBwdEpiArgs kargs;                         // 176 B
     Stage3Meta meta;                             //  24 B
 };
 static_assert(sizeof(Stage3Lds) <= 21504u, "Stage3Lds must stay <= 21,504 B for 3 CTAs/CU");
@@ -1933,16 +2111,28 @@ void kda_bwd_epilogue_kernel(KdaBwdEpiArgs args) {
         if (tid < 32) {
             lds.dbeta_v[tid] = 0.0F;
             float b = 0.0F;
+            float b_mult = 1.0F;
             if (tid < rows) {
                 const std::int64_t b_idx =
                     (tok0 + static_cast<std::int64_t>(tid)) * static_cast<std::int64_t>(Hv_now) + hv;
-                b = load_eff_beta_scalar(
-                    lds_read_arg(lds.kargs.beta_ptr), b_idx,
-                    lds_read_arg(lds.kargs.gating_fp32),
-                    lds_read_arg(lds.kargs.fuse_beta_sig),
-                    lds_read_arg(lds.kargs.allow_neg_eig));
+                const void* bp = lds_read_arg(lds.kargs.beta_ptr);
+                const int g_fp32 = lds_read_arg(lds.kargs.gating_fp32);
+                const int f_sig = lds_read_arg(lds.kargs.fuse_beta_sig);
+                const int a_neg = lds_read_arg(lds.kargs.allow_neg_eig);
+                const float raw = (g_fp32 != 0)
+                    ? dev::as_global_const<float>(bp)[b_idx]
+                    : prim::bf16_to_f32(dev::as_global_const<std::uint16_t>(bp)[b_idx]);
+                b_mult = (a_neg != 0) ? 2.0F : 1.0F;
+                if (f_sig != 0) {
+                    const float s = dev::kda_sigmoid_f32(raw);
+                    b = s * b_mult;
+                    b_mult *= s * (1.0F - s);
+                } else {
+                    b = raw * b_mult;
+                }
             }
             lds.beta[tid] = b;
+            lds.beta_mult[tid] = b_mult;
         }
         prim::wait_lgkmcnt<0, true>();
 
@@ -2523,11 +2713,11 @@ void kda_bwd_epilogue_kernel(KdaBwdEpiArgs args) {
         prim::wait_lgkmcnt<0, true>();
 
         if (tid < rows) {
-            const float db_tot = lds.dbeta_v[tid] +
-                                 lds.dbeta_k[0][tid] + lds.dbeta_k[1][tid] +
-                                 lds.dbeta_k[2][tid] + lds.dbeta_k[3][tid] +
-                                 lds.dbeta_k[4][tid] + lds.dbeta_k[5][tid] +
-                                 lds.dbeta_k[6][tid] + lds.dbeta_k[7][tid];
+            const float db_tot = (lds.dbeta_v[tid] +
+                                  lds.dbeta_k[0][tid] + lds.dbeta_k[1][tid] +
+                                  lds.dbeta_k[2][tid] + lds.dbeta_k[3][tid] +
+                                  lds.dbeta_k[4][tid] + lds.dbeta_k[5][tid] +
+                                  lds.dbeta_k[6][tid] + lds.dbeta_k[7][tid]) * lds.beta_mult[tid];
             const std::size_t b_off =
                 static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(tid)) * static_cast<std::size_t>(Hv_now) +
                 static_cast<std::size_t>(hv);
@@ -2580,126 +2770,88 @@ void kda_bwd_epilogue_kernel(KdaBwdEpiArgs args) {
     const std::size_t qk_head_off_out = qk_head_off + static_cast<std::size_t>(sc0_o);
     const int dqkv_f32 = lds_read_arg(lds.kargs.dqkv_is_fp32);
 
-    auto store_staged_qk = [&](void* dst_p, prim::vec4_fp32 v0, prim::vec4_fp32 v1) {
+    auto store_staged_qk = [&](void* dst_p, const void* norm_p, const float* rstd_p,
+                               prim::vec4_fp32 v0, prim::vec4_fp32 v1) {
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             lds.main.scan_f32[r_out][c0_out + j] = v0[j];
             lds.main.scan_f32[16 + r_out][c0_out + j] = v1[j];
         }
         prim::wait_lgkmcnt<0, true>();
-        if (sr_o < rows) {
-            const std::size_t off0 = static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(sr_o)) * qk_tok_stride + qk_head_off_out;
-            prim::vec4_fp32 out0{
-                lds.main.scan_f32[sr_o][sc0_o + 0], lds.main.scan_f32[sr_o][sc0_o + 1],
-                lds.main.scan_f32[sr_o][sc0_o + 2], lds.main.scan_f32[sr_o][sc0_o + 3]};
-            if (dqkv_f32 != 0) {
-                prim::vec4_uint raw0{};
-                __builtin_memcpy(&raw0, &out0, 16u);
-                *dev::as_global_mut<prim::vec4_uint>(static_cast<float*>(dst_p) + off0) = raw0;
-            } else {
-                *dev::as_global_mut<std::uint64_t>(static_cast<std::uint16_t*>(dst_p) + off0) =
-                    bf16x4_to_u64(pack_f32x4_bf16_fast(out0));
+        #pragma unroll
+        for (int half_r = 0; half_r < 2; ++half_r) {
+            const int row_i = half_r * 16 + sr_o;
+            const bool valid_r = (row_i < rows);
+            const std::int64_t tok_i = tok0 + static_cast<std::int64_t>(valid_r ? row_i : 0);
+            const std::size_t off_i =
+                static_cast<std::size_t>(tok_i) * qk_tok_stride + qk_head_off_out;
+            prim::vec4_fp32 out_v{
+                lds.main.scan_f32[row_i][sc0_o + 0], lds.main.scan_f32[row_i][sc0_o + 1],
+                lds.main.scan_f32[row_i][sc0_o + 2], lds.main.scan_f32[row_i][sc0_o + 3]};
+            if (rstd_p != nullptr) {
+                prim::vec4_fp32 nh{0.0F, 0.0F, 0.0F, 0.0F};
+                float rstd = 0.0F;
+                if (valid_r) {
+                    nh = unpack_bf16x4_f32(u64_to_bf16x4(
+                        gload<std::uint64_t>(dev::as_global_const<std::uint16_t>(norm_p) + off_i)));
+                    rstd = dev::as_global_const<float>(rstd_p)[
+                        static_cast<std::size_t>(tok_i) * static_cast<std::size_t>(Hq_now) +
+                        static_cast<std::size_t>(hq)];
+                }
+                const float dot = prim::warp_sum_32(
+                    fmaf(nh[0], out_v[0], fmaf(nh[1], out_v[1], fmaf(nh[2], out_v[2], nh[3] * out_v[3]))));
+                if (valid_r) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        out_v[j] = rstd * fmaf(-nh[j], dot, out_v[j]);
+                    }
+                }
             }
-        }
-        if (16 + sr_o < rows) {
-            const std::size_t off1 = static_cast<std::size_t>(tok0 + static_cast<std::int64_t>(16 + sr_o)) * qk_tok_stride + qk_head_off_out;
-            prim::vec4_fp32 out1{
-                lds.main.scan_f32[16 + sr_o][sc0_o + 0], lds.main.scan_f32[16 + sr_o][sc0_o + 1],
-                lds.main.scan_f32[16 + sr_o][sc0_o + 2], lds.main.scan_f32[16 + sr_o][sc0_o + 3]};
-            if (dqkv_f32 != 0) {
-                prim::vec4_uint raw1{};
-                __builtin_memcpy(&raw1, &out1, 16u);
-                *dev::as_global_mut<prim::vec4_uint>(static_cast<float*>(dst_p) + off1) = raw1;
-            } else {
-                *dev::as_global_mut<std::uint64_t>(static_cast<std::uint16_t*>(dst_p) + off1) =
-                    bf16x4_to_u64(pack_f32x4_bf16_fast(out1));
+            if (valid_r) {
+                if (dqkv_f32 != 0) {
+                    prim::vec4_uint raw_u{};
+                    __builtin_memcpy(&raw_u, &out_v, 16u);
+                    *dev::as_global_mut<prim::vec4_uint>(static_cast<float*>(dst_p) + off_i) = raw_u;
+                } else {
+                    *dev::as_global_mut<std::uint64_t>(static_cast<std::uint16_t*>(dst_p) + off_i) =
+                        bf16x4_to_u64(pack_f32x4_bf16_fast(out_v));
+                }
             }
         }
         prim::wait_lgkmcnt<0, true>();
     };
-    store_staged_qk(lds_read_arg(lds.kargs.dq_ptr), dq_acc0, dq_acc1);
-    store_staged_qk(lds_read_arg(lds.kargs.dk_ptr), dk_acc0, dk_acc1);
+    store_staged_qk(
+        lds_read_arg(lds.kargs.dq_ptr),
+        lds_read_arg(lds.kargs.q_ptr),
+        lds_read_arg(lds.kargs.q_rstd_ptr),
+        dq_acc0, dq_acc1);
+    store_staged_qk(
+        lds_read_arg(lds.kargs.dk_ptr),
+        lds_read_arg(lds.kargs.k_ptr),
+        lds_read_arg(lds.kargs.k_rstd_ptr),
+        dk_acc0, dk_acc1);
 }
 
-// ============================================================================
-// Post-Pass 1: Q/K L2-Normalization VJP (0 B LDS, FP32 or BF16 in-place)
-// ============================================================================
-__global__ __launch_bounds__(256, 4)
-void kda_bwd_qk_l2norm_vjp_kernel(
-    const void* q_norm,
-    const void* k_norm,
-    const float* q_rstd,
-    const float* k_rstd,
-    void* dq_io,
-    void* dk_io,
-    int total_rows,
-    int dqkv_is_fp32) {
-#pragma clang fp contract(off)
-    const int wave_id = static_cast<int>(threadIdx.x >> 6);
-    const int lane = static_cast<int>(threadIdx.x & 63u);
-    const int row = static_cast<int>(blockIdx.x) * 4 + wave_id;
-    if (row >= total_rows) return;
-
-    const std::size_t off_u32 = static_cast<std::size_t>(row) * 64u + static_cast<std::size_t>(lane);
-    const prim::vec2_fp32 qh = prim::bf16x2_to_f32x2(dev::as_global_const<std::uint32_t>(q_norm)[off_u32]);
-    const prim::vec2_fp32 kh = prim::bf16x2_to_f32x2(dev::as_global_const<std::uint32_t>(k_norm)[off_u32]);
-    const float rq = dev::as_global_const<float>(q_rstd)[row];
-    const float rk = dev::as_global_const<float>(k_rstd)[row];
-
-    prim::vec2_fp32 dq{}, dk{};
-    if (dqkv_is_fp32 != 0) {
-        const prim::vec2_uint dq_u = dev::as_global_const<prim::vec2_uint>(dq_io)[off_u32];
-        const prim::vec2_uint dk_u = dev::as_global_const<prim::vec2_uint>(dk_io)[off_u32];
-        __builtin_memcpy(&dq, &dq_u, 8u);
-        __builtin_memcpy(&dk, &dk_u, 8u);
-    } else {
-        dq = prim::bf16x2_to_f32x2(dev::as_global_const<std::uint32_t>(dq_io)[off_u32]);
-        dk = prim::bf16x2_to_f32x2(dev::as_global_const<std::uint32_t>(dk_io)[off_u32]);
+int resolve_kda_bwd_cu_count(int limit) noexcept {
+    if (limit > 0) {
+        return limit;
     }
-
-    const float dot_q = prim::warp_sum_64(fmaf(qh[0], dq[0], qh[1] * dq[1]));
-    const float dot_k = prim::warp_sum_64(fmaf(kh[0], dk[0], kh[1] * dk[1]));
-
-    const prim::vec2_fp32 dq_out{rq * fmaf(-qh[0], dot_q, dq[0]), rq * fmaf(-qh[1], dot_q, dq[1])};
-    const prim::vec2_fp32 dk_out{rk * fmaf(-kh[0], dot_k, dk[0]), rk * fmaf(-kh[1], dot_k, dk[1])};
-
-    if (dqkv_is_fp32 != 0) {
-        prim::vec2_uint dq_u{}, dk_u{};
-        __builtin_memcpy(&dq_u, &dq_out, 8u);
-        __builtin_memcpy(&dk_u, &dk_out, 8u);
-        dev::as_global_mut<prim::vec2_uint>(dq_io)[off_u32] = dq_u;
-        dev::as_global_mut<prim::vec2_uint>(dk_io)[off_u32] = dk_u;
-    } else {
-        dev::as_global_mut<std::uint32_t>(dq_io)[off_u32] = prim::pack_bf16x2_fast(dq_out[0], dq_out[1]);
-        dev::as_global_mut<std::uint32_t>(dk_io)[off_u32] = prim::pack_bf16x2_fast(dk_out[0], dk_out[1]);
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        return 64;
     }
-}
-
-// ============================================================================
-// Post-Pass 2: Optional Beta Activation VJP (0 B LDS)
-// ============================================================================
-__global__ __launch_bounds__(256, 4)
-void kda_bwd_beta_vjp_kernel(
-    const void* beta_raw_ptr,
-    float* dbeta_io,
-    std::int64_t total_elems,
-    int gating_fp32,
-    int fuse_sigmoid,
-    int allow_neg_eig) {
-#pragma clang fp contract(off)
-    const std::int64_t idx =
-        static_cast<std::int64_t>(blockIdx.x) * 256 + static_cast<std::int64_t>(threadIdx.x);
-    if (idx >= total_elems) return;
-    float mult = (allow_neg_eig != 0) ? 2.0F : 1.0F;
-    if (fuse_sigmoid != 0) {
-        const float raw = (gating_fp32 != 0)
-            ? dev::as_global_const<float>(beta_raw_ptr)[idx]
-            : prim::bf16_to_f32(dev::as_global_const<std::uint16_t>(beta_raw_ptr)[idx]);
-        const float s = dev::kda_sigmoid_f32(raw);
-        mult *= s * (1.0F - s);
+    static std::atomic<int> cached_cus[64]{};
+    const int c = cached_cus[dev].load(std::memory_order_relaxed);
+    if (c > 0) {
+        return c;
     }
-    auto* db = dev::as_global_mut<float>(dbeta_io);
-    db[idx] *= mult;
+    hipDeviceProp_t prop{};
+    int cus = 64;
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess && prop.multiProcessorCount > 0) {
+        cus = prop.multiProcessorCount;
+    }
+    cached_cus[dev].store(cus, std::memory_order_relaxed);
+    return cus;
 }
 
 }  // namespace
@@ -2754,52 +2906,36 @@ HcuLaStatus launch_kda_bwd(const KdaBwdParams& params, hipStream_t stream) {
         d_chunk_offsets = co_ws;
     }
 
-    // 2. Optional Q/K L2-normalization pre-pass
-    const void* q_eff = params.q_ptr;
-    const void* k_eff = params.k_ptr;
+    // 2. Resolve Q/K L2Norm & Raw-Gate workspace slices (both fused inside Stage 0 prep_wu_kernel!)
+    void* q_norm = nullptr;
+    void* k_norm = nullptr;
     float* q_rstd = nullptr;
     float* k_rstd = nullptr;
+    const void* q_eff = params.q_ptr;
+    const void* k_eff = params.k_ptr;
     if (c.use_qk_l2norm()) {
-        void* q_norm = params.ws.slice_ptr<void>(
+        q_norm = params.ws.slice_ptr<void>(
             params.workspace_ptr, params.ws.q_norm_off, params.ws.q_norm_bytes);
-        void* k_norm = params.ws.slice_ptr<void>(
+        k_norm = params.ws.slice_ptr<void>(
             params.workspace_ptr, params.ws.k_norm_off, params.ws.k_norm_bytes);
         q_rstd = params.ws.slice_ptr<float>(
             params.workspace_ptr, params.ws.q_rstd_off, params.ws.q_rstd_bytes);
         k_rstd = params.ws.slice_ptr<float>(
             params.workspace_ptr, params.ws.k_rstd_off, params.ws.k_rstd_bytes);
-        const int total_qk_rows = c.num_tokens * Hq;
-        hipLaunchKernelGGL(
-            kda_bwd_qk_l2norm_fwd_kernel,
-            dim3(static_cast<unsigned>((total_qk_rows + 3) / 4)),
-            dim3(256), 0, stream,
-            params.q_ptr, params.k_ptr, q_norm, k_norm, q_rstd, k_rstd,
-            total_qk_rows, c.l2norm_eps);
         q_eff = q_norm;
         k_eff = k_norm;
     }
 
-    // 3. Optional raw gate -> chunk-local base-2 g_cum pre-pass.
-    // Note: HcuLaBwdParams outputs dg_ptr = dL/dg_nat (with respect to the post-activation
-    // step gate g_nat matching the token oracle; no da_log/ddt_bias VJP outputs exist in C API).
+    const void* g_prep_in = params.decay_g_ptr;
+    float* g_cum_ws = nullptr;
     const float* g_cum_eff = static_cast<const float*>(params.decay_g_ptr);
+    int g_src_is_bf16 = 0;
     if (c.fuse_raw_gate()) {
-        float* g_cum_ws = params.ws.slice_ptr<float>(
+        g_cum_ws = params.ws.slice_ptr<float>(
             params.workspace_ptr, params.ws.g_cum_off, params.ws.g_cum_bytes);
         const bool use_proj = (params.a_log_ptr != nullptr);
-        const void* g_src = (use_proj && params.raw_a_ptr != nullptr) ? params.raw_a_ptr : params.decay_g_ptr;
-        const int src_is_bf16 = (use_proj && params.raw_a_ptr != nullptr && gating_fp32 == 0) ? 1 : 0;
-        const float sp_beta = c.softplus_beta;
-        const float inv_sp_beta = 1.0F / sp_beta;
-        hipLaunchKernelGGL(
-            kda_bwd_g_cumsum_kernel,
-            dim3(static_cast<unsigned>(Hv), static_cast<unsigned>(total_chunks)),
-            dim3(256), 0, stream,
-            g_src, params.a_log_ptr, params.dt_bias_ptr, g_cum_ws,
-            params.d_cu_seqlens, d_chunk_offsets,
-            is_varlen, per_seq_tokens, S, total_chunks, Hv,
-            src_is_bf16, c.dt_bias_is_bf16, c.safe_gate() ? 1 : 0,
-            sp_beta, inv_sp_beta, c.softplus_threshold, c.lower_bound);
+        g_prep_in = (use_proj && params.raw_a_ptr != nullptr) ? params.raw_a_ptr : params.decay_g_ptr;
+        g_src_is_bf16 = (use_proj && params.raw_a_ptr != nullptr && gating_fp32 == 0) ? 1 : 0;
         g_cum_eff = g_cum_ws;
     }
 
@@ -2811,21 +2947,61 @@ HcuLaStatus launch_kda_bwd(const KdaBwdParams& params, hipStream_t stream) {
         (c.ckpt_mode == HCU_LA_CKPT_FULL_WITH_H) &&
         (params.saved_h_ptr != nullptr);
 
-    // 4. Stage 0: 8-Wave Chunk-Parallel Akk + Aqk (I3 or saved) + W + U (3blk/24w!)
+    // 3. Stage 0: 8-Wave Chunk-Parallel Fused L2Norm + g_cumsum + Akk/Aqk + W + U (3blk/24w!)
+    KdaBwdPrepArgs prep_args{};
+    prep_args.q_ptr = params.q_ptr;
+    prep_args.k_ptr = params.k_ptr;
+    prep_args.v_ptr = params.v_ptr;
+    prep_args.g_in_ptr = g_prep_in;
+    prep_args.a_log_ptr = params.a_log_ptr;
+    prep_args.dt_bias_ptr = params.dt_bias_ptr;
+    prep_args.beta_ptr = params.beta_ptr;
+    prep_args.saved_aqk_ptr = has_factors ? params.saved_factor0_ptr : nullptr;
+    prep_args.saved_akk_ptr = has_factors ? params.saved_factor1_ptr : nullptr;
+    prep_args.q_norm_out = q_norm;
+    prep_args.k_norm_out = k_norm;
+    prep_args.q_rstd_out = q_rstd;
+    prep_args.k_rstd_out = k_rstd;
+    prep_args.g_cum_out = g_cum_ws;
+    prep_args.tape_base = tape_base;
+    prep_args.d_cu_seqlens = params.d_cu_seqlens;
+    prep_args.d_chunk_offsets = d_chunk_offsets;
+    prep_args.is_varlen = is_varlen;
+    prep_args.per_seq_tokens = per_seq_tokens;
+    prep_args.num_sequences = S;
+    prep_args.total_chunks = total_chunks;
+    prep_args.Hq = Hq;
+    prep_args.Hv = Hv;
+    prep_args.gva = gva;
+    prep_args.scale = c.eff_scale;
+    prep_args.l2norm_eps = c.l2norm_eps;
+    prep_args.sp_beta = c.softplus_beta;
+    prep_args.inv_sp_beta = 1.0F / c.softplus_beta;
+    prep_args.sp_thresh = c.softplus_threshold;
+    prep_args.lower_bound = c.lower_bound;
+    prep_args.use_qk_l2norm = c.use_qk_l2norm() ? 1 : 0;
+    prep_args.fuse_raw_gate = c.fuse_raw_gate() ? 1 : 0;
+    prep_args.g_src_is_bf16 = g_src_is_bf16;
+    prep_args.dt_bias_is_bf16 = c.dt_bias_is_bf16;
+    prep_args.safe_gate = c.safe_gate() ? 1 : 0;
+    prep_args.gating_fp32 = gating_fp32;
+    prep_args.fuse_beta_sig = fuse_beta_sig;
+    prep_args.allow_neg_eig = allow_neg_eig;
     hipLaunchKernelGGL(
         kda_bwd_prep_wu_kernel,
         dim3(static_cast<unsigned>(Hv), static_cast<unsigned>(total_chunks)),
-        dim3(512), 0, stream,
-        q_eff, k_eff, params.v_ptr, g_cum_eff, params.beta_ptr,
-        has_factors ? params.saved_factor0_ptr : nullptr,
-        has_factors ? params.saved_factor1_ptr : nullptr,
-        tape_base,
-        params.d_cu_seqlens, d_chunk_offsets,
-        is_varlen, per_seq_tokens, S, total_chunks,
-        Hq, Hv, gva, c.eff_scale, gating_fp32, fuse_beta_sig, allow_neg_eig);
+        dim3(512), 0, stream, prep_args);
 
-    // 5. Stage 1: FULL_WITH_H chunk-parallel OR Split-V forward state replay (SV=1 for >=64, SV=4 for <64)
+    // 4. Stage 1: FULL_WITH_H chunk-parallel OR CU-aware Split-V forward state replay (SV in {1,2,4,8}).
+    // Only split V when total CTAs fill < 75% of device CUs (4*shv*SV < 3*hw_cus); beyond 75% fill
+    // (e.g., shv=64 on 80-CU gfx936), doubling SV creates a partial 2nd wave and 2x redundant Q/K/g reads.
+    const std::int64_t hw_cus_3 = static_cast<std::int64_t>(resolve_kda_bwd_cu_count(c.execution_cu_limit)) * 3;
+    const std::int64_t shv64 = static_cast<std::int64_t>(S) * static_cast<std::int64_t>(Hv);
     const int shv = S * Hv;
+    const int bwd_vsub = (shv64 * 4 >= hw_cus_3) ? 128
+                       : (shv64 * 8 >= hw_cus_3) ? 64
+                       : (shv64 * 16 >= hw_cus_3) ? 32
+                       : 16;
     if (has_full_h) {
         hipLaunchKernelGGL(
             kda_bwd_fullh_y_kernel,
@@ -2834,7 +3010,7 @@ HcuLaStatus launch_kda_bwd(const KdaBwdParams& params, hipStream_t stream) {
             params.saved_h_ptr, tape_base,
             params.d_cu_seqlens, d_chunk_offsets,
             is_varlen, per_seq_tokens, S, total_chunks, Hv);
-    } else if (shv >= 64) {
+    } else if (bwd_vsub == 128) {
         hipLaunchKernelGGL(
             (kda_bwd_replay_state_kernel<128>),
             dim3(static_cast<unsigned>(shv), 1u),
@@ -2843,7 +3019,16 @@ HcuLaStatus launch_kda_bwd(const KdaBwdParams& params, hipStream_t stream) {
             params.d_cu_seqlens, d_chunk_offsets,
             is_varlen, per_seq_tokens, Hq, Hv, gva,
             state_v_first, init_state_bf16);
-    } else {
+    } else if (bwd_vsub == 64) {
+        hipLaunchKernelGGL(
+            (kda_bwd_replay_state_kernel<64>),
+            dim3(static_cast<unsigned>(shv), 2u),
+            dim3(256), 0, stream,
+            k_eff, g_cum_eff, params.initial_state_ptr, tape_base,
+            params.d_cu_seqlens, d_chunk_offsets,
+            is_varlen, per_seq_tokens, Hq, Hv, gva,
+            state_v_first, init_state_bf16);
+    } else if (bwd_vsub == 32) {
         hipLaunchKernelGGL(
             (kda_bwd_replay_state_kernel<32>),
             dim3(static_cast<unsigned>(shv), 4u),
@@ -2852,9 +3037,18 @@ HcuLaStatus launch_kda_bwd(const KdaBwdParams& params, hipStream_t stream) {
             params.d_cu_seqlens, d_chunk_offsets,
             is_varlen, per_seq_tokens, Hq, Hv, gva,
             state_v_first, init_state_bf16);
+    } else {
+        hipLaunchKernelGGL(
+            (kda_bwd_replay_state_kernel<16>),
+            dim3(static_cast<unsigned>(shv), 8u),
+            dim3(256), 0, stream,
+            k_eff, g_cum_eff, params.initial_state_ptr, tape_base,
+            params.d_cu_seqlens, d_chunk_offsets,
+            is_varlen, per_seq_tokens, Hq, Hv, gva,
+            state_v_first, init_state_bf16);
     }
 
-    // 6. Stage 2: Split-V reverse dH scan -> dH_end (BFP9), dZ, dV, dH0 (SV=1 for >=64, SV=4 for <64)
+    // 5. Stage 2: CU-aware Split-V reverse dH scan -> dH_end (BFP9), dZ, dV, dH0 (SV in {1,2,4,8})
     KdaBwdRevArgs rev_args{};
     rev_args.q_ptr = q_eff;
     rev_args.k_ptr = k_eff;
@@ -2877,19 +3071,29 @@ HcuLaStatus launch_kda_bwd(const KdaBwdParams& params, hipStream_t stream) {
     rev_args.gating_fp32 = gating_fp32;
     rev_args.fuse_beta_sig = fuse_beta_sig;
     rev_args.allow_neg_eig = allow_neg_eig;
-    if (shv >= 64) {
+    if (bwd_vsub == 128) {
         hipLaunchKernelGGL(
             (kda_bwd_rev_state_kernel<128>),
             dim3(static_cast<unsigned>(shv), 1u),
             dim3(512), 0, stream, rev_args);
-    } else {
+    } else if (bwd_vsub == 64) {
+        hipLaunchKernelGGL(
+            (kda_bwd_rev_state_kernel<64>),
+            dim3(static_cast<unsigned>(shv), 2u),
+            dim3(256), 0, stream, rev_args);
+    } else if (bwd_vsub == 32) {
         hipLaunchKernelGGL(
             (kda_bwd_rev_state_kernel<32>),
             dim3(static_cast<unsigned>(shv), 4u),
             dim3(256), 0, stream, rev_args);
+    } else {
+        hipLaunchKernelGGL(
+            (kda_bwd_rev_state_kernel<16>),
+            dim3(static_cast<unsigned>(shv), 8u),
+            dim3(256), 0, stream, rev_args);
     }
 
-    // 7. Stage 3: 8-Wave Chunk-parallel GQA-fused epilogue (dim3(Hq, total_chunks) -> channel spread!)
+    // 6. Stage 3: 8-Wave Chunk-parallel GQA-fused epilogue (with inlined L2Norm & Beta VJPs!)
     KdaBwdEpiArgs epi_args{};
     epi_args.q_ptr = q_eff;
     epi_args.k_ptr = k_eff;
@@ -2897,6 +3101,8 @@ HcuLaStatus launch_kda_bwd(const KdaBwdParams& params, hipStream_t stream) {
     epi_args.g_cum_ptr = g_cum_eff;
     epi_args.beta_ptr = params.beta_ptr;
     epi_args.dout_ptr = params.dout_ptr;
+    epi_args.q_rstd_ptr = q_rstd;
+    epi_args.k_rstd_ptr = k_rstd;
     epi_args.tape_base = tape_base;
     epi_args.dq_ptr = params.dq_ptr;
     epi_args.dk_ptr = params.dk_ptr;
@@ -2920,29 +3126,6 @@ HcuLaStatus launch_kda_bwd(const KdaBwdParams& params, hipStream_t stream) {
         kda_bwd_epilogue_kernel,
         dim3(static_cast<unsigned>(Hq), static_cast<unsigned>(total_chunks)),
         dim3(512), 0, stream, epi_args);
-
-    // 8. Optional Q/K L2-normalization VJP post-pass
-    if (c.use_qk_l2norm()) {
-        const int total_qk_rows = c.num_tokens * Hq;
-        hipLaunchKernelGGL(
-            kda_bwd_qk_l2norm_vjp_kernel,
-            dim3(static_cast<unsigned>((total_qk_rows + 3) / 4)),
-            dim3(256), 0, stream,
-            q_eff, k_eff, q_rstd, k_rstd,
-            params.dq_ptr, params.dk_ptr,
-            total_qk_rows, params.dqkv_is_fp32);
-    }
-
-    // 9. Optional beta activation VJP post-pass
-    if (fuse_beta_sig != 0 || allow_neg_eig != 0) {
-        const std::int64_t total_beta = static_cast<std::int64_t>(c.num_tokens) * static_cast<std::int64_t>(Hv);
-        hipLaunchKernelGGL(
-            kda_bwd_beta_vjp_kernel,
-            dim3(static_cast<unsigned>((total_beta + 255) / 256)),
-            dim3(256), 0, stream,
-            params.beta_ptr, params.dbeta_ptr, total_beta,
-            gating_fp32, fuse_beta_sig, allow_neg_eig);
-    }
 
     const hipError_t err = hipGetLastError();
     return (err == hipSuccess) ? HCU_LA_STATUS_SUCCESS : HCU_LA_STATUS_HIP_ERROR;
