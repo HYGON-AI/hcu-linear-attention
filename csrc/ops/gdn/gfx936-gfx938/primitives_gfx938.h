@@ -48,7 +48,6 @@ inline constexpr bool kIsGfx938Native = false;
 // ============================================================================
 // Vector & Fragment Types
 // ============================================================================
-using vec2_bf16 = unsigned short __attribute__((__vector_size__(2 * sizeof(unsigned short))));
 using vec4_bf16 = unsigned short __attribute__((__vector_size__(4 * sizeof(unsigned short))));
 using vec2_fp32 = float __attribute__((__vector_size__(2 * sizeof(float))));
 using vec4_fp32 = float __attribute__((__vector_size__(4 * sizeof(float))));
@@ -80,14 +79,6 @@ union Fp32x4 {
 // ============================================================================
 __device__ __forceinline__ int lane_id() {
     return static_cast<int>(threadIdx.x & 63u);
-}
-
-__device__ __forceinline__ int mmac_row_id() {
-    return static_cast<int>(threadIdx.x & 15u);
-}
-
-__device__ __forceinline__ int mmac_col_group() {
-    return static_cast<int>((threadIdx.x >> 4) & 3u);
 }
 
 __device__ __forceinline__ int readfirstlane(int v) {
@@ -135,11 +126,6 @@ __device__ __forceinline__ float fast_log2f(float x) {
 #endif
 }
 
-__device__ __forceinline__ float fast_expf(float x) {
-    constexpr float kLog2E = 1.4426950408889634F;
-    return fast_exp2f(x * kLog2E);
-}
-
 __device__ __forceinline__ float fast_rcpf(float x) {
 #if defined(__HIP_DEVICE_COMPILE__)
     return __builtin_amdgcn_rcpf(x);
@@ -154,17 +140,6 @@ __device__ __forceinline__ float fast_rsqrtf(float x) {
 #else
     return rsqrtf(x);
 #endif
-}
-
-__device__ __forceinline__ float silu_f32(float x) {
-    return x * fast_rcpf(1.0F + fast_expf(-x));
-}
-
-__device__ __forceinline__ float softplus_f32(float x, float beta = 1.0F, float threshold = 20.0F) {
-    constexpr float kLn2 = 0.6931471805599453F;
-    const float bx = beta * x;
-    if (bx > threshold) return x;
-    return (fast_log2f(1.0F + fast_expf(bx)) * kLn2) * fast_rcpf(beta);
 }
 
 // ============================================================================
@@ -352,207 +327,8 @@ __device__ __forceinline__ void wait_lgkmcnt() {
 }
 
 // ============================================================================
-// Buffer SRD & Vectorized Memory Operations (portable gfx936 & gfx938)
+// Explicit 64-bit Global Stores (eliminates generic flat_* latency)
 // ============================================================================
-// Wave-uniform 128-bit Buffer Resource Descriptor (SRD).
-// Caller must ensure `ptr` is wave-uniform (or pass readfirstlane-broadcast pointer).
-template <int CacheSwizzleHeadDim = 0>
-__device__ __forceinline__ vec4_uint make_buffer_srd(
-    const void* ptr,
-    std::uint32_t num_records = 0x80000000u) {
-    const std::uint64_t addr = reinterpret_cast<std::uint64_t>(ptr);
-    std::uint32_t lo = readfirstlane_u32(static_cast<std::uint32_t>(addr & 0xFFFFFFFFull));
-    std::uint32_t hi = readfirstlane_u32(static_cast<std::uint32_t>(addr >> 32));
-    if constexpr (CacheSwizzleHeadDim == 128) {
-        hi += 0x41000000u;  // bit 62: cache swizzle, bits 48..61: 256 B stride
-    } else if constexpr (CacheSwizzleHeadDim == 64) {
-        hi += 0x40800000u;  // bit 62: cache swizzle, bits 48..61: 128 B stride
-    }
-    vec4_uint srd{lo, hi, num_records, 0x00020000u};
-    return srd;
-}
-
-// Direct global -> LDS async 16 B/lane buffer load via M0 (`buffer_load_dwordx4 ... offen lds`).
-// `lds_ptr` + `lds_byte_off` must be wave-uniform LDS byte address.
-__device__ __forceinline__ void buffer_load_dwordx4_lds(
-    void* lds_base_ptr,
-    vec4_uint srd,
-    int lds_byte_off,
-    int soff_bytes,
-    int voff_bytes) {
-#if defined(__gfx936__) || defined(__gfx938__)
-    const int lds_addr = readfirstlane(static_cast<int>(reinterpret_cast<std::uintptr_t>(lds_base_ptr)) + lds_byte_off);
-    const int soff_u = readfirstlane(soff_bytes);
-    __builtin_amdgcn_sched_barrier(0);
-    asm volatile(
-        "s_mov_b32 m0, %1\n\t"
-        "buffer_load_dwordx4 %0, %2, %3, offen offset:0, lds\n"
-        :
-        : "v"(voff_bytes), "s"(lds_addr), "s"(srd), "s"(soff_u)
-        : "memory");
-#else
-    (void)lds_base_ptr; (void)srd; (void)lds_byte_off; (void)soff_bytes; (void)voff_bytes;
-#endif
-}
-
-// Builtin variant of buffer->LDS (`Bytes` in {4, 8, 16}; `Aux` bit0=glc, bit1=slc, bit2=dlc).
-template <int Bytes = 16, int Aux = 0>
-__device__ __forceinline__ void raw_buffer_load_lds(
-    vec4_uint srd,
-    void* lds_ptr,
-    int voff_bytes,
-    int soff_bytes) {
-    static_assert(Bytes == 4 || Bytes == 8 || Bytes == 16);
-#if defined(__gfx936__) || defined(__gfx938__)
-    __builtin_hcu_raw_buffer_load_lds(srd, lds_ptr, Bytes, voff_bytes, soff_bytes, 0, Aux);
-#else
-    (void)srd; (void)lds_ptr; (void)voff_bytes; (void)soff_bytes;
-#endif
-}
-
-template <bool BypassCache = false>
-__device__ __forceinline__ vec4_uint buffer_load_dwordx4(
-    vec4_uint srd,
-    int voff_bytes,
-    int soff_bytes = 0) {
-    vec4_uint out{0u, 0u, 0u, 0u};
-#if defined(__gfx936__) || defined(__gfx938__)
-    const int soff_u = readfirstlane(soff_bytes);
-    if constexpr (BypassCache) {
-        asm volatile(
-            "buffer_load_dwordx4 %0, %1, %2, %3, offen offset:0 glc slc\n"
-            : "=&v"(out)
-            : "v"(voff_bytes), "s"(srd), "s"(soff_u)
-            : "memory");
-    } else {
-        asm volatile(
-            "buffer_load_dwordx4 %0, %1, %2, %3, offen offset:0\n"
-            : "=&v"(out)
-            : "v"(voff_bytes), "s"(srd), "s"(soff_u)
-            : "memory");
-    }
-#else
-    (void)srd; (void)voff_bytes; (void)soff_bytes;
-#endif
-    return out;
-}
-
-template <bool BypassCache = false>
-__device__ __forceinline__ vec2_uint buffer_load_dwordx2(
-    vec4_uint srd,
-    int voff_bytes,
-    int soff_bytes = 0) {
-    vec2_uint out{0u, 0u};
-#if defined(__gfx936__) || defined(__gfx938__)
-    const int soff_u = readfirstlane(soff_bytes);
-    if constexpr (BypassCache) {
-        asm volatile(
-            "buffer_load_dwordx2 %0, %1, %2, %3, offen offset:0 glc slc\n"
-            : "=&v"(out)
-            : "v"(voff_bytes), "s"(srd), "s"(soff_u)
-            : "memory");
-    } else {
-        asm volatile(
-            "buffer_load_dwordx2 %0, %1, %2, %3, offen offset:0\n"
-            : "=&v"(out)
-            : "v"(voff_bytes), "s"(srd), "s"(soff_u)
-            : "memory");
-    }
-#else
-    (void)srd; (void)voff_bytes; (void)soff_bytes;
-#endif
-    return out;
-}
-
-template <bool BypassCache = false>
-__device__ __forceinline__ void buffer_store_dwordx4(
-    vec4_uint data,
-    vec4_uint srd,
-    int voff_bytes,
-    int soff_bytes = 0) {
-#if defined(__gfx936__) || defined(__gfx938__)
-    const int soff_u = readfirstlane(soff_bytes);
-    if constexpr (BypassCache) {
-        asm volatile(
-            "buffer_store_dwordx4 %0, %1, %2, %3, offen offset:0 glc slc\n"
-            :
-            : "v"(data), "v"(voff_bytes), "s"(srd), "s"(soff_u)
-            : "memory");
-    } else {
-        asm volatile(
-            "buffer_store_dwordx4 %0, %1, %2, %3, offen offset:0\n"
-            :
-            : "v"(data), "v"(voff_bytes), "s"(srd), "s"(soff_u)
-            : "memory");
-    }
-#else
-    (void)data; (void)srd; (void)voff_bytes; (void)soff_bytes;
-#endif
-}
-
-template <bool BypassCache = false>
-__device__ __forceinline__ void buffer_store_dwordx2(
-    vec2_uint data,
-    vec4_uint srd,
-    int voff_bytes,
-    int soff_bytes = 0) {
-#if defined(__gfx936__) || defined(__gfx938__)
-    const int soff_u = readfirstlane(soff_bytes);
-    if constexpr (BypassCache) {
-        asm volatile(
-            "buffer_store_dwordx2 %0, %1, %2, %3, offen offset:0 glc slc\n"
-            :
-            : "v"(data), "v"(voff_bytes), "s"(srd), "s"(soff_u)
-            : "memory");
-    } else {
-        asm volatile(
-            "buffer_store_dwordx2 %0, %1, %2, %3, offen offset:0\n"
-            :
-            : "v"(data), "v"(voff_bytes), "s"(srd), "s"(soff_u)
-            : "memory");
-    }
-#else
-    (void)data; (void)srd; (void)voff_bytes; (void)soff_bytes;
-#endif
-}
-
-// ============================================================================
-// Explicit 64-bit Global Loads/Stores (eliminates generic flat_* latency)
-// ============================================================================
-template <bool BypassCache = false>
-__device__ __forceinline__ vec4_uint global_load_dwordx4(const void* ptr) {
-    vec4_uint out{0u, 0u, 0u, 0u};
-#if defined(__gfx936__) || defined(__gfx938__)
-    if constexpr (BypassCache) {
-        asm volatile("global_load_dwordx4 %0, %1, off glc slc\n"
-                     : "=&v"(out) : "v"(ptr) : "memory");
-    } else {
-        asm volatile("global_load_dwordx4 %0, %1, off\n"
-                     : "=&v"(out) : "v"(ptr) : "memory");
-    }
-#else
-    (void)ptr;
-#endif
-    return out;
-}
-
-template <bool BypassCache = false>
-__device__ __forceinline__ vec2_uint global_load_dwordx2(const void* ptr) {
-    vec2_uint out{0u, 0u};
-#if defined(__gfx936__) || defined(__gfx938__)
-    if constexpr (BypassCache) {
-        asm volatile("global_load_dwordx2 %0, %1, off glc slc\n"
-                     : "=&v"(out) : "v"(ptr) : "memory");
-    } else {
-        asm volatile("global_load_dwordx2 %0, %1, off\n"
-                     : "=&v"(out) : "v"(ptr) : "memory");
-    }
-#else
-    (void)ptr;
-#endif
-    return out;
-}
-
 template <bool BypassCache = false>
 __device__ __forceinline__ void global_store_dwordx4(void* ptr, vec4_uint data) {
 #if defined(__gfx936__) || defined(__gfx938__)
@@ -568,21 +344,6 @@ __device__ __forceinline__ void global_store_dwordx4(void* ptr, vec4_uint data) 
 #endif
 }
 
-template <bool BypassCache = false>
-__device__ __forceinline__ void global_store_dwordx2(void* ptr, vec2_uint data) {
-#if defined(__gfx936__) || defined(__gfx938__)
-    if constexpr (BypassCache) {
-        asm volatile("global_store_dwordx2 %0, %1, off glc slc\n"
-                     :: "v"(ptr), "v"(data) : "memory");
-    } else {
-        asm volatile("global_store_dwordx2 %0, %1, off\n"
-                     :: "v"(ptr), "v"(data) : "memory");
-    }
-#else
-    (void)ptr; (void)data;
-#endif
-}
-
 // ============================================================================
 // LDS Matrix Reads (verified compiler builtins — NEVER raw inline asm)
 // ============================================================================
@@ -591,9 +352,6 @@ __device__ __forceinline__ void global_store_dwordx2(void* ptr, vec2_uint data) 
 //   - ds_read_m32x16_bf16 (NON-alt):
 //       b16x4[0] = (k = g*4 + 0..3, n = r)      [cols 0..15]
 //       b16x4[1] = (k = g*4 + 0..3, n = 16 + r) [cols 16..31]
-//   - ds_read_m32x16_bf16_alt (ALT):
-//       b16x4[0] = (k = g*4 + 0..3, n = 2*r)     [EVEN cols 0,2,...,30]
-//       b16x4[1] = (k = g*4 + 0..3, n = 2*r + 1) [ODD  cols 1,3,...,31]
 __device__ __forceinline__ Bf16x8 ds_read_m32x16_bf16(const void* lds_lane_ptr) {
     Bf16x8 out{};
 #if defined(__gfx936__) || defined(__gfx938__)
@@ -605,19 +363,8 @@ __device__ __forceinline__ Bf16x8 ds_read_m32x16_bf16(const void* lds_lane_ptr) 
     return out;
 }
 
-__device__ __forceinline__ Bf16x8 ds_read_m32x16_bf16_alt(const void* lds_lane_ptr) {
-    Bf16x8 out{};
-#if defined(__gfx936__) || defined(__gfx938__)
-    auto* ptr = (__attribute__((address_space(3))) short*)const_cast<void*>(lds_lane_ptr);
-    out.i16x8 = __builtin_hcu_ds_read_m32x16_bf16_alt(ptr);
-#else
-    (void)lds_lane_ptr;
-#endif
-    return out;
-}
-
 // ============================================================================
-// MMAC 16x16x16 BF16 & 16x16x8 FP32 (portable gfx936 & gfx938)
+// MMAC 16x16x16 BF16 (portable gfx936 & gfx938)
 // ============================================================================
 // Silicon-verified fragment layout for wave64 (`r = lane & 15`, `g = lane >> 4`, `i in 0..3`):
 //   A [16, 16]: 4 BF16s at (row = r, k = g * 4 + i)
@@ -630,18 +377,6 @@ __device__ __forceinline__ vec4_fp32 mmac_f32_16x16x16_bf16(
     vec4_fp32 out = __builtin_hcu_mmac_f32_16x16x16_bf16(a, b, c);
     // 0-instruction convergence anchor: Clang 18 omits `convergent` on HCU MMAC builtins,
     // which otherwise lets LLVM sink v_mmac under divergent EXEC masks on partial chunks.
-    asm volatile("" : "+v"(out));
-    return out;
-#else
-    (void)a; (void)b;
-    return c;
-#endif
-}
-
-__device__ __forceinline__ vec4_fp32 mmac_f32_16x16x8_f32(
-    vec2_fp32 a, vec2_fp32 b, vec4_fp32 c) {
-#if defined(__gfx936__) || defined(__gfx938__)
-    vec4_fp32 out = __builtin_hcu_mmac_16x16x8_f32(a, b, c);
     asm volatile("" : "+v"(out));
     return out;
 #else

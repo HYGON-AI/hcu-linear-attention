@@ -194,7 +194,9 @@ __device__ __forceinline__ void compute_fused_raw_g_cumsum_to_lds_cold(
             if (safe_gate && lb < 0.0F) {
                 gv = fmaxf(gv, lb);
             }
-            gv *= kLog2E;
+            // Clamp single-step log2 decay at -320 (0.5 * -320 = -160 < -149 -> exp2 == +0.0f in FP32)
+            // so 32-token g_cum stays finite (>= -10240) and never triggers (-Inf) - (-Inf) = NaN.
+            gv = fmaxf(gv * kLog2E, -320.0F);
         }
         acc += gv;
         lds.main.g_f32[rt][d] = acc;
@@ -349,8 +351,10 @@ __device__ __forceinline__ void prepare_step0_vec4(
                 }
                 const vec2_fp32 m0 = dev::pk_mul_f32(vec2_fp32{gv[0], gv[1]}, l2e2);
                 const vec2_fp32 m1 = dev::pk_mul_f32(vec2_fp32{gv[2], gv[3]}, l2e2);
-                const vec2_fp32 a0 = dev::pk_add_f32(vec2_fp32{acc[0], acc[1]}, m0);
-                const vec2_fp32 a1 = dev::pk_add_f32(vec2_fp32{acc[2], acc[3]}, m1);
+                const vec2_fp32 c0{fmaxf(m0[0], -320.0F), fmaxf(m0[1], -320.0F)};
+                const vec2_fp32 c1{fmaxf(m1[0], -320.0F), fmaxf(m1[1], -320.0F)};
+                const vec2_fp32 a0 = dev::pk_add_f32(vec2_fp32{acc[0], acc[1]}, c0);
+                const vec2_fp32 a1 = dev::pk_add_f32(vec2_fp32{acc[2], acc[3]}, c1);
                 acc = vec4_fp32{a0[0], a0[1], a1[0], a1[1]};
             }
             gv = acc;
@@ -947,7 +951,7 @@ __device__ __forceinline__ void fast_compute_akk_to_lds(
                           l_acc[2] + l_acc1[2], l_acc[3] + l_acc1[3]};
     }
 
-    vec4_bf16 neg_l10_b{0u, 0u, 0u, 0u};
+    vec4_fp32 neg_l10_f{0.0F, 0.0F, 0.0F, 0.0F};
     if (wave == 0 || wave == 2) {
         const int ll = no_licm_i32(lane);
         const int rl = ll & 15;
@@ -961,35 +965,47 @@ __device__ __forceinline__ void fast_compute_akk_to_lds(
             nl[j] = dev::f32_mask(m_row & dev::mask_gt_i32(rl, gl * 4 + j), -lc[j]);
         }
         std::uint16_t* inv_lds = (wave == 0) ? lds.f1.fast.inv_b[0] : lds.f1.fast.inv_b[1];
-        const vec4_fp32 a_diag_f = invert_16x16_diag_block_kda(nl, inv_lds, ll);
-        const vec4_bf16 out_b = pack_unit_lower_diag16_valid(a_diag_f, rb, rl, gl, valid_rows);
-        __builtin_memcpy(&lds.f1.fast.akk[wave][fz_blk4(rl, gl) * 4u], &out_b, 8u);
+        const vec4_fp32 a_diag_f = mask_unit_lower_diag16_valid_f32(
+            invert_16x16_diag_block_kda(nl, inv_lds, ll), rb, rl, gl, valid_rows);
+        vec4_bf16 out_hi, out_lo;
+        split_f32x4_bf16_rne(a_diag_f, out_hi, out_lo);
+        const unsigned fz_off = fz_blk4(rl, gl) * 4u;
+        std::uint16_t* lo_lds = (wave == 0) ? lds.f1.fast.akk[1] : lds.f1.fast.inv_b[1];
+        __builtin_memcpy(&lds.f1.fast.akk[wave][fz_off], &out_hi, 8u);
+        __builtin_memcpy(&lo_lds[fz_off], &out_lo, 8u);
     } else if (wave == 1) {
         const int ll = no_licm_i32(lane);
         const int rl = ll & 15;
         const int gl = ll >> 4;
         const vec4_fp32 lc1 = dev::mmac_to_contig_f32x4(l_acc, rl, gl);
         const std::uint32_t m_row = dev::mask_gt_i32(valid_rows, 16 + rl);
-        neg_l10_b = dev::pack_f32x4_bf16_rne(vec4_fp32{
+        neg_l10_f = vec4_fp32{
             dev::f32_mask(m_row, -lc1[0]), dev::f32_mask(m_row, -lc1[1]),
-            dev::f32_mask(m_row, -lc1[2]), dev::f32_mask(m_row, -lc1[3])});
+            dev::f32_mask(m_row, -lc1[2]), dev::f32_mask(m_row, -lc1[3])};
     }
-    prim::wait_lgkmcnt<0, true>();  // Barrier #1: akk[0] & akk[2] live
+    prim::wait_lgkmcnt<0, true>();  // Barrier #1: akk[0,2] (hi) & akk[1]/inv_b[1] (lo) live
 
     if (wave == 1) {
         const int ll = no_licm_i32(lane);
         const int rl = ll & 15;
         const int gl = ll >> 4;
         const unsigned fz_off = fz_blk4(rl, gl) * 4u;
-        vec4_bf16 a00_b{}, a11_b{};
-        __builtin_memcpy(&a00_b, &lds.f1.fast.akk[0][fz_off], 8u);
-        __builtin_memcpy(&a11_b, &lds.f1.fast.akk[2][fz_off], 8u);
-        vec4_fp32 a10_f{0.0F, 0.0F, 0.0F, 0.0F};
+        vec4_bf16 a00_hi{}, a00_lo{}, a11_hi{}, a11_lo{};
+        __builtin_memcpy(&a00_hi, &lds.f1.fast.akk[0][fz_off], 8u);
+        __builtin_memcpy(&a00_lo, &lds.f1.fast.akk[1][fz_off], 8u);
+        __builtin_memcpy(&a11_hi, &lds.f1.fast.akk[2][fz_off], 8u);
+        __builtin_memcpy(&a11_lo, &lds.f1.fast.inv_b[1][fz_off], 8u);
+        vec4_fp32 a10_f = neg_l10_f;
 #pragma unroll 1
         for (int step = 0; step < 2; ++step) {
-            const vec4_bf16 lhs_b = (step == 0) ? a11_b : dev::pack_f32x4_bf16_rne(a10_f);
-            const vec4_bf16 rhs_b = (step == 0) ? neg_l10_b : a00_b;
-            a10_f = matmul_16x16_bf16_t512(lhs_b, rhs_b, lds.f1.fast.inv_b[0], rl, gl);
+            vec4_bf16 d_hi, d_lo;
+            split_f32x4_bf16_rne(a10_f, d_hi, d_lo);
+            const vec4_bf16 lhs_hi = (step == 0) ? a11_hi : d_hi;
+            const vec4_bf16 lhs_lo = (step == 0) ? a11_lo : d_lo;
+            const vec4_bf16 rhs_hi = (step == 0) ? d_hi : a00_hi;
+            const vec4_bf16 rhs_lo = (step == 0) ? d_lo : a00_lo;
+            a10_f = matmul_16x16_presplit_bf16_t512(
+                lhs_hi, lhs_lo, rhs_hi, rhs_lo, lds.f1.fast.inv_b[0], rl, gl);
         }
         const std::uint32_t mv = dev::mask_gt_i32(valid_rows, 16 + rl);
         const vec4_bf16 raw10 = dev::pack_f32x4_bf16_rne(a10_f);
@@ -1040,7 +1056,7 @@ void kda_fwd_stage1_prep_kernel(KdaFwdKernelArgs args_in) {
         const std::uint32_t uf = lds.args.uflags;
         if ((uf & (kFwdFlagFuseRawGate | kFwdFlagFuseProjAlog)) ==
             (kFwdFlagFuseRawGate | kFwdFlagFuseProjAlog)) {
-            lds.neg_exp_alog = -dev::hw_expf(dev::as_global_const<float>(lds.args.a_log_ptr)[hv]);
+            lds.neg_exp_alog = -dev::hw_expf(fminf(dev::as_global_const<float>(lds.args.a_log_ptr)[hv], 88.0F));
         } else {
             lds.neg_exp_alog = 0.0F;
         }
@@ -1637,7 +1653,7 @@ void kda_fwd_chunk32_kernel(KdaFwdKernelArgs args_in) {
         lds.num_chunks = nchunks;
         if ((uf & (kFwdFlagFuseRawGate | kFwdFlagFuseProjAlog)) ==
             (kFwdFlagFuseRawGate | kFwdFlagFuseProjAlog)) {
-            lds.neg_exp_alog = -dev::hw_expf(dev::as_global_const<float>(lds.args.a_log_ptr)[hv]);
+            lds.neg_exp_alog = -dev::hw_expf(fminf(dev::as_global_const<float>(lds.args.a_log_ptr)[hv], 88.0F));
         } else {
             lds.neg_exp_alog = 0.0F;
         }

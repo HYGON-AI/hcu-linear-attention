@@ -80,7 +80,6 @@ HcuLaStatus fwd_run(const HcuLaFwdParams* params, hipStream_t stream) {
 
     KdaFwdParams kp{};
     kp.common = build_common_from_topo(params->topo, params->fusion, params->ckpt_mode, params->flags);
-    kp.ws = plan_kda_fwd_workspace(params);
     kp.raw = params;
 
     kp.q_ptr = params->q_ptr;

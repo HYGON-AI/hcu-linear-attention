@@ -938,6 +938,109 @@ def test_gpu_kda_corrk_and_vfirst_fp64_oracle(state_v_first):
 
 
 @gpu_only
+@pytest.mark.parametrize("ckpt_mode", [HcuLaCkptMode.NONE_RECOMPUTE, HcuLaCkptMode.FACTORS_ONLY])
+def test_gpu_kda_high_coupling_schur_and_extreme_rawgate_oracle(ckpt_mode):
+    """Verify KDA 2-term BF16-split Schur under high-coupling corrK (c ~ 1.81) and unclamped extreme raw gate."""
+    device = torch.device("cuda")
+    torch.manual_seed(20261227)
+    b, t_seq, hq, hv, dk, dv = 1, 64, 2, 4, 128, 128
+    scale = 1.0 / math.sqrt(dk)
+
+    # 1. High-coupling correlated unnormalized K (0.80 * shared + 0.20 * rand, ||k_t||^2 = 2.0, beta = 0.90625 -> c = 1.8125)
+    q_raw = (torch.randn(b, t_seq, hq, dk, device=device) * 0.35).to(torch.bfloat16)
+    shared_k = torch.randn(b, 1, hq, dk, device=device, dtype=torch.float32)
+    k_f32 = 0.80 * shared_k + 0.20 * torch.randn(b, t_seq, hq, dk, device=device, dtype=torch.float32)
+    k_f32 = k_f32 * torch.rsqrt(k_f32.square().sum(dim=-1, keepdim=True)) * math.sqrt(2.0)
+    k_raw = k_f32.to(torch.bfloat16)
+    v_raw = (torch.randn(b, t_seq, hv, dv, device=device) * 0.35).to(torch.bfloat16)
+    g_raw = torch.full((b, t_seq, hv, dk), -0.03, device=device, dtype=torch.float32)
+    beta_raw = torch.full((b, t_seq, hv), 0.90625, device=device, dtype=torch.bfloat16)
+    h0_raw = torch.randn(b, hv, dk, dv, device=device, dtype=torch.float32) * 0.15
+    do_raw = (torch.randn(b, t_seq, hv, dv, device=device) * 0.35).to(torch.bfloat16)
+    dht_raw = torch.randn(b, hv, dk, dv, device=device, dtype=torch.float32) * 0.15
+
+    q = q_raw.clone().requires_grad_(True)
+    k = k_raw.clone().requires_grad_(True)
+    v = v_raw.clone().requires_grad_(True)
+    g = g_raw.clone().requires_grad_(True)
+    beta = beta_raw.clone().requires_grad_(True)
+    h0 = h0_raw.clone().requires_grad_(True)
+    o, ht = chunk_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=scale,
+        initial_state=h0,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=False,
+        checkpoint_mode=ckpt_mode,
+    )
+    assert ht is not None
+    torch.autograd.backward((o, ht), (do_raw, dht_raw))
+    torch.cuda.synchronize()
+
+    rq = q_raw.cpu().to(torch.float64).requires_grad_(True)
+    rk = k_raw.cpu().to(torch.float64).requires_grad_(True)
+    rv = v_raw.cpu().to(torch.float64).requires_grad_(True)
+    rg = g_raw.cpu().to(torch.float64).requires_grad_(True)
+    rb = beta_raw.cpu().to(torch.float64).requires_grad_(True)
+    rh0 = h0_raw.cpu().to(torch.float64).requires_grad_(True)
+    ro, rht = fp64_gdn_kda_reference(
+        is_kda=True, q=rq, k=rk, v=rv, g=rg, beta=rb, scale=scale, initial_state=rh0, use_qk_l2norm=False
+    )
+    torch.autograd.backward((ro, rht), (do_raw.cpu().to(torch.float64), dht_raw.cpu().to(torch.float64)))
+
+    _assert_oracle_close("KDA.c2.O", o, ro, 0.02)
+    _assert_oracle_close("KDA.c2.ht", ht, rht, 0.02)
+    _assert_oracle_close("KDA.c2.dQ", q.grad, rq.grad, 0.02)
+    _assert_oracle_close("KDA.c2.dK", k.grad, rk.grad, 0.02)
+    _assert_oracle_close("KDA.c2.dV", v.grad, rv.grad, 0.02)
+    _assert_oracle_close("KDA.c2.dH0", h0.grad, rh0.grad, 0.02)
+
+    # 2. Extreme unclamped raw gate (-1e37f) without SAFE_GATE across full (T=32) and partial (T=17) chunks
+    for t_ext in (32, 17):
+        g_ext = torch.full((b, t_ext, hv, dk), -1.0e37 if t_ext == 17 else -0.05, device=device, dtype=torch.float32)
+        if t_ext == 32:
+            g_ext[:, :16] = -1.0e37
+        q_e = q_raw[:, :t_ext].clone().requires_grad_(True)
+        k_e = (torch.randn(b, t_ext, hq, dk, device=device) * 0.35).to(torch.bfloat16).requires_grad_(True)
+        v_e = v_raw[:, :t_ext].clone().requires_grad_(True)
+        g_e = g_ext.clone().requires_grad_(True)
+        b_e = torch.full((b, t_ext, hv), 0.35, device=device, dtype=torch.bfloat16, requires_grad=True)
+        h0_e = h0_raw.clone().requires_grad_(True)
+        o_e, ht_e = chunk_kda(
+            q_e,
+            k_e,
+            v_e,
+            g_e,
+            b_e,
+            scale=scale,
+            initial_state=h0_e,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            checkpoint_mode=ckpt_mode,
+        )
+        assert ht_e is not None
+        torch.autograd.backward((o_e, ht_e), (do_raw[:, :t_ext], dht_raw))
+        torch.cuda.synchronize()
+        for name, ten in (
+            ("o", o_e),
+            ("ht", ht_e),
+            ("dq", q_e.grad),
+            ("dk", k_e.grad),
+            ("dv", v_e.grad),
+            ("dg", g_e.grad),
+            ("dbeta", b_e.grad),
+            ("dh0", h0_e.grad),
+        ):
+            assert ten is not None and bool(torch.isfinite(ten).all().item()), (
+                f"Non-finite tensor in extreme gate (T={t_ext}): {name}"
+            )
+
+
+@gpu_only
 @pytest.mark.parametrize("dk,dv", [(64, 64), (64, 128), (128, 64), (128, 128)])
 @pytest.mark.parametrize("with_d_z", [False, True])
 def test_gpu_mamba2_autograd_fp64_oracle_hook(dk, dv, with_d_z):

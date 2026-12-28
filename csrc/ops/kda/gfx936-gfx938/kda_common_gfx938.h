@@ -86,23 +86,8 @@ inline int resolve_kda_total_chunks(const HcuLaTopology& t) noexcept {
     return (t.num_tokens + kChunkSize - 1) / kChunkSize + t.num_sequences;
 }
 
-inline bool kda_fwd_needs_g_prep(const HcuLaFwdParams* p) noexcept {
-    if (p == nullptr) return false;
-    const bool fuse_raw = (p->flags & HCU_LA_FLAG_FUSE_RAW_GATE) != 0u;
-    const bool safe_gate = (p->flags & HCU_LA_FLAG_SAFE_GATE) != 0u && p->fusion.lower_bound < 0.0f;
-    return fuse_raw || safe_gate;
-}
-
-inline bool kda_fwd_needs_beta_prep(const HcuLaFwdParams* p) noexcept {
-    if (p == nullptr) return false;
-    const bool fuse_beta = (p->flags & HCU_LA_FLAG_FUSE_BETA_SIGMOID) != 0u;
-    const bool neg_eig = (p->flags & HCU_LA_FLAG_ALLOW_NEG_EIGVAL) != 0u;
-    const bool fp32_beta = (p->fusion.gating_input_is_fp32 != 0);
-    return fuse_beta || neg_eig || fp32_beta;
-}
-
 // ============================================================================
-// Workspace Layouts (Unified KdaWorkspaceLayout + FWD/BWD Planners)
+// Workspace Layouts (BWD Planner)
 // ============================================================================
 struct KdaWorkspaceLayout {
     std::size_t total_bytes = 0u;
@@ -142,55 +127,6 @@ struct KdaWorkspaceLayout {
         return reinterpret_cast<T*>(static_cast<std::uint8_t*>(base) + off);
     }
 };
-
-using KdaFwdWorkspaceLayout = KdaWorkspaceLayout;
-using KdaBwdWorkspaceLayout = KdaWorkspaceLayout;
-
-// Dense flags==0 KDA FWD requires strictly 0 B workspace (host ABI + VRAM ledger invariant).
-inline KdaWorkspaceLayout plan_kda_fwd_workspace(const HcuLaFwdParams* p) noexcept {
-    KdaWorkspaceLayout ws{};
-    if (p == nullptr || p->topo.num_tokens <= 0) {
-        return ws;
-    }
-    const HcuLaTopology& t = p->topo;
-    const auto tok = static_cast<std::size_t>(t.num_tokens);
-    const auto hq = static_cast<std::size_t>(t.num_query_heads);
-    const auto hv = static_cast<std::size_t>(t.num_value_heads);
-    std::size_t cur = 0u;
-
-    if ((p->flags & HCU_LA_FLAG_USE_QK_L2NORM) != 0u) {
-        ws.q_norm_off = cur;
-        ws.q_norm_bytes = align_up(tok * hq * static_cast<std::size_t>(kHeadDimK) * 2u);
-        cur += ws.q_norm_bytes;
-        ws.k_norm_off = cur;
-        ws.k_norm_bytes = align_up(tok * hq * static_cast<std::size_t>(kHeadDimK) * 2u);
-        cur += ws.k_norm_bytes;
-    }
-    if (kda_fwd_needs_g_prep(p)) {
-        ws.g_cum_off = cur;
-        ws.g_cum_bytes = align_up(tok * hv * static_cast<std::size_t>(kHeadDimK) * sizeof(float));
-        cur += ws.g_cum_bytes;
-    }
-    if (kda_fwd_needs_beta_prep(p)) {
-        ws.beta_prep_off = cur;
-        ws.beta_prep_bytes = align_up(tok * hv * sizeof(float));
-        cur += ws.beta_prep_bytes;
-    }
-    if (t.is_varlen != 0 && t.num_sequences > 0) {
-        if (t.d_chunk_offsets == nullptr) {
-            ws.chunk_offsets_off = cur;
-            ws.chunk_offsets_bytes = align_up(static_cast<std::size_t>(t.num_sequences + 1) * sizeof(std::int64_t));
-            cur += ws.chunk_offsets_bytes;
-        }
-        if (t.num_sequences >= 2) {
-            ws.doc_order_off = cur;
-            ws.doc_order_bytes = align_up(static_cast<std::size_t>(t.num_sequences) * sizeof(std::int32_t));
-            cur += ws.doc_order_bytes;
-        }
-    }
-    ws.total_bytes = cur;
-    return ws;
-}
 
 // Dense flags==0 KDA BWD requires strictly chunks * Hv * 57,344 B (host ABI + VRAM ledger invariant).
 inline KdaWorkspaceLayout plan_kda_bwd_workspace(const HcuLaBwdParams* p) noexcept {
@@ -282,7 +218,6 @@ struct KdaParams {
 
 struct KdaFwdParams {
     KdaParams common{};
-    KdaWorkspaceLayout ws{};
     const HcuLaFwdParams* raw = nullptr;
 
     // Inputs
@@ -680,18 +615,6 @@ __device__ __forceinline__ float scan_suffix_32(float x, int lane) {
 __device__ __forceinline__ std::int64_t load_i64_uniform(const std::int64_t* ptr, int idx) {
     const std::uint64_t raw = as_global_const<std::uint64_t>(ptr)[idx];
     return static_cast<std::int64_t>(prim::readfirstlane_u64(raw));
-}
-
-__device__ __forceinline__ std::int64_t resolve_slot_idx(
-    const void* d_indices, int indices_is_i64, int seq_idx) {
-    if (d_indices == nullptr) {
-        return static_cast<std::int64_t>(seq_idx);
-    }
-    if (indices_is_i64 != 0) {
-        return load_i64_uniform(static_cast<const std::int64_t*>(d_indices), seq_idx);
-    }
-    const std::int32_t s32 = as_global_const<std::int32_t>(d_indices)[seq_idx];
-    return static_cast<std::int64_t>(prim::readfirstlane(s32));
 }
 
 __device__ __forceinline__ bool slot_is_valid(std::int64_t slot, std::int64_t num_slots) {

@@ -912,7 +912,7 @@ __device__ __forceinline__ void inf_kf_load_head_gate_const(
     if constexpr (FuseGate) {
         constexpr float kLog2E_ = 1.4426950408889634f;
         const void* alog_s = inf_sptr_const(args.a_log_ptr, static_cast<std::int64_t>(hv) * 4LL);
-        const float a_log = __uint_as_float(inf_gload_u32_s(alog_s));
+        const float a_log = fminf(__uint_as_float(inf_gload_u32_s(alog_s)), 88.0f);
         neg_exp_a_out = -inf_exp2f(a_log * kLog2E_);
         if (args.dt_bias_ptr != nullptr) {
             if ((uflags & kInfDtBiasBf16) != 0u) {
@@ -1117,7 +1117,7 @@ __device__ __forceinline__ void inf_vf_load_head_gate_const(
     if constexpr (FuseGate) {
         constexpr float kLog2E_ = 1.4426950408889634f;
         const void* alog_s = inf_sptr_const(args.a_log_ptr, static_cast<std::int64_t>(hv) * 4LL);
-        const float a_log = __uint_as_float(inf_gload_u32_s(alog_s));
+        const float a_log = fminf(__uint_as_float(inf_gload_u32_s(alog_s)), 88.0f);
         neg_exp_a_out = -inf_exp2f(a_log * kLog2E_);
         if (args.dt_bias_ptr != nullptr) {
             if ((uflags & kInfDtBiasBf16) != 0u) {
@@ -1836,7 +1836,7 @@ __device__ __forceinline__ void inf_64_load_startup_and_step0(
         }
         if constexpr (FuseGate) {
             constexpr float kLog2E_ = 1.4426950408889634f;
-            out.neg_exp_a = -inf_exp2f(a_log_pre * kLog2E_);
+            out.neg_exp_a = -inf_exp2f(fminf(a_log_pre, 88.0f) * kLog2E_);
         }
     }
 
@@ -1871,7 +1871,7 @@ __device__ __forceinline__ void inf_64_finish_deferred_meta(
     if constexpr (FuseGate) {
         constexpr float kLog2E_ = 1.4426950408889634f;
         const float a_log = *inf_sqc_ptr<InfSqcF32*>(args.a_log_ptr, static_cast<std::int64_t>(hv) * 4LL);
-        st.neg_exp_a = -inf_exp2f(a_log * kLog2E_);
+        st.neg_exp_a = -inf_exp2f(fminf(a_log, 88.0f) * kLog2E_);
     }
     const bool want_write = ((uflags & kInfCommitFinal) != 0u) && (args.state_out_ptr != nullptr);
     void* state_out_head_s = nullptr;
