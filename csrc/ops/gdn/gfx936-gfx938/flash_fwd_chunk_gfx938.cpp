@@ -186,69 +186,6 @@ struct alignas(16) ChunkHoLds128Mls938 {
 };
 static_assert(sizeof(ChunkHoLds128Mls938) <= 21504u, "MLS938 Stage 2 LDS must stay <= 21,504 B (3 CTAs/CU = 24w/CU)");
 
-__device__ __forceinline__ void load_state_to_htreg_8w_938(
-    vec4_fp32 (&ht_reg)[8],
-    const void* base_ptr,
-    std::int64_t elem_off,
-    bool is_bf16,
-    int state_v_first,
-    int v_base,
-    int wave,
-    int r,
-    int g) {
-    if (base_ptr == nullptr || elem_off < 0LL) {
-#pragma unroll
-        for (int kt = 0; kt < 8; ++kt) {
-            ht_reg[kt] = vec4_fp32{0.0F, 0.0F, 0.0F, 0.0F};
-        }
-        return;
-    }
-    const auto* f32_p = detail::as_global_const<float>(base_ptr) + elem_off;
-    const auto* bf16_p = detail::as_global_const<std::uint16_t>(base_ptr) + elem_off;
-    const int v = v_base + wave * 16 + r;
-#pragma unroll
-    for (int kt = 0; kt < 8; ++kt) {
-        vec4_fp32 vals{};
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int k = kt * 16 + g * 4 + j;
-            const int idx = state_v_first ? (v * 128 + k) : (k * 128 + v);
-            vals[j] = is_bf16 ? prim::bf16_to_f32(bf16_p[idx]) : f32_p[idx];
-        }
-        ht_reg[kt] = vals;
-        if ((kt & 1) == 1) prim::sched_barrier();
-    }
-}
-
-__device__ __forceinline__ void store_htreg_to_state_8w_938(
-    const vec4_fp32 (&ht_reg)[8],
-    void* base_ptr,
-    std::int64_t elem_off,
-    bool is_bf16,
-    int state_v_first,
-    int v_base,
-    int wave,
-    int r,
-    int g) {
-    if (base_ptr == nullptr || elem_off < 0LL) return;
-    auto* f32_p = detail::as_global_mut<float>(base_ptr) + elem_off;
-    auto* bf16_p = detail::as_global_mut<std::uint16_t>(base_ptr) + elem_off;
-    const int v = v_base + wave * 16 + r;
-#pragma unroll
-    for (int kt = 0; kt < 8; ++kt) {
-        const vec4_fp32 vals = ht_reg[kt];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int k = kt * 16 + g * 4 + j;
-            const int idx = state_v_first ? (v * 128 + k) : (k * 128 + v);
-            if (is_bf16) {
-                bf16_p[idx] = detail::bf16_rne_branchless(vals[j]);
-            } else {
-                f32_p[idx] = vals[j];
-            }
-        }
-    }
-}
 #elif defined(__gfx936__)
 // ============================================================================
 // gfx936 3-CTA/CU (24w/CU BV=128, 12w/CU BV=64) H^T-Resident Stage-2 Engine
@@ -347,17 +284,20 @@ __device__ __forceinline__ int permute_mmac_col_936(int col) {
     return (col & ~15) | ((col & 3) << 2) | ((col >> 2) & 3);
 }
 
+#endif
+
+#if defined(__gfx936__) || defined(__gfx938__)
 // Only the register layout changes. Global states keep their original
 // V-first or K-first layout, including FP32 segment seeds from Auto-CP.
-enum class HtLayout936 { Contiguous, Interleaved };
+enum class HtLayout { Contiguous, Interleaved };
 
-template <HtLayout936 Layout>
-__device__ __forceinline__ int state_column_936(int kt, int g, int j) {
-    return kt * 16 + (Layout == HtLayout936::Contiguous ? 4 * g + j : g + 4 * j);
+template <HtLayout Layout>
+__device__ __forceinline__ int state_column(int kt, int g, int j) {
+    return kt * 16 + (Layout == HtLayout::Contiguous ? 4 * g + j : g + 4 * j);
 }
 
-template <HtLayout936 Layout>
-__device__ __forceinline__ void load_state_to_htreg_936(
+template <HtLayout Layout>
+__device__ __forceinline__ void load_state_to_htreg(
     vec4_fp32 (&ht_reg)[8],
     const void* base_ptr,
     std::int64_t elem_off,
@@ -382,7 +322,7 @@ __device__ __forceinline__ void load_state_to_htreg_936(
         vec4_fp32 vals{};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int k = state_column_936<Layout>(kt, g, j);
+            const int k = state_column<Layout>(kt, g, j);
             const int idx = state_v_first ? (v * 128 + k) : (k * 128 + v);
             vals[j] = is_bf16 ? prim::bf16_to_f32(bf16_p[idx]) : f32_p[idx];
         }
@@ -391,8 +331,8 @@ __device__ __forceinline__ void load_state_to_htreg_936(
     }
 }
 
-template <HtLayout936 Layout>
-__device__ __forceinline__ void store_htreg_to_state_936(
+template <HtLayout Layout>
+__device__ __forceinline__ void store_htreg_to_state(
     const vec4_fp32 (&ht_reg)[8],
     void* base_ptr,
     std::int64_t elem_off,
@@ -411,7 +351,7 @@ __device__ __forceinline__ void store_htreg_to_state_936(
         const vec4_fp32 vals = ht_reg[kt];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int k = state_column_936<Layout>(kt, g, j);
+            const int k = state_column<Layout>(kt, g, j);
             const int idx = state_v_first ? (v * 128 + k) : (k * 128 + v);
             if (is_bf16) {
                 bf16_p[idx] = detail::bf16_rne_branchless(vals[j]);
@@ -1502,13 +1442,13 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
                 const std::int64_t seg_h0_off =
                     (static_cast<std::int64_t>(owner) * static_cast<std::int64_t>(nvh) +
                      static_cast<std::int64_t>(hv)) * 16384LL;
-                load_state_to_htreg_8w_938(ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, v_base, wave, r, g);
+                load_state_to_htreg<HtLayout::Contiguous>(ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, v_base, wave, r, g);
             } else {
                 const bool is_bf16 = (args.paged.state_flags & kFwdStateFlagInitBf16) != 0;
                 const std::int64_t init_off = detail::resolve_state_elem_offset(
                     args.initial_state_ptr, prim::readfirstlane(lds.epilogue_meta[0]),
                     hv, nvh, args.paged, kFwdStateFlagPagedInit);
-                load_state_to_htreg_8w_938(ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, v_base, wave, r, g);
+                load_state_to_htreg<HtLayout::Contiguous>(ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, v_base, wave, r, g);
             }
         }
 
@@ -1866,7 +1806,7 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
             const bool ht_bf16 = (args.paged.state_flags & kFwdStateFlagHtBf16) != 0;
             const std::int64_t ht_off = detail::resolve_state_elem_offset(
                 args.ht_ptr, epi_raw_seq, hv, nvh, args.paged, kFwdStateFlagPagedHt);
-            store_htreg_to_state_8w_938(ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, v_base, wave, r, g);
+            store_htreg_to_state<HtLayout::Contiguous>(ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, v_base, wave, r, g);
         }
         return;
     } else
@@ -1890,14 +1830,14 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
                 const std::int64_t seg_h0_off =
                     (static_cast<std::int64_t>(owner) * static_cast<std::int64_t>(nvh) +
                      static_cast<std::int64_t>(hv)) * 16384LL;
-                load_state_to_htreg_936<HtLayout936::Contiguous>(
+                load_state_to_htreg<HtLayout::Contiguous>(
                     ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, v_base, wave, r, g);
             } else {
                 const bool is_bf16 = (args.paged.state_flags & kFwdStateFlagInitBf16) != 0;
                 const std::int64_t init_off = detail::resolve_state_elem_offset(
                     args.initial_state_ptr, prim::readfirstlane(lds.epilogue_meta[0]),
                     hv, nvh, args.paged, kFwdStateFlagPagedInit);
-                load_state_to_htreg_936<HtLayout936::Contiguous>(
+                load_state_to_htreg<HtLayout::Contiguous>(
                     ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, v_base, wave, r, g);
             }
         }
@@ -2150,7 +2090,7 @@ void fwd_chunk_fused_ho_gfx938_kernel(FwdChunkHoArgs in_args) {
             const bool ht_bf16 = (args.paged.state_flags & kFwdStateFlagHtBf16) != 0;
             const std::int64_t ht_off = detail::resolve_state_elem_offset(
                 args.ht_ptr, epi_raw_seq, hv, nvh, args.paged, kFwdStateFlagPagedHt);
-            store_htreg_to_state_936<HtLayout936::Contiguous>(
+            store_htreg_to_state<HtLayout::Contiguous>(
                 ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, v_base, wave, r, g);
         }
         return;
@@ -2590,13 +2530,13 @@ void fwd_chunk_fused_ho_bv128_gfx938_kernel(FwdChunkHoArgs in_args) {
                 const std::int64_t seg_h0_off =
                     (static_cast<std::int64_t>(owner) * static_cast<std::int64_t>(nvh) +
                      static_cast<std::int64_t>(hv)) * 16384LL;
-                load_state_to_htreg_8w_938(ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, 0, wave, r, g);
+                load_state_to_htreg<HtLayout::Contiguous>(ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, 0, wave, r, g);
             } else {
                 const bool is_bf16 = (args.paged.state_flags & kFwdStateFlagInitBf16) != 0;
                 const std::int64_t init_off = detail::resolve_state_elem_offset(
                     args.initial_state_ptr, prim::readfirstlane(lds.epilogue_meta[0]),
                     hv, nvh, args.paged, kFwdStateFlagPagedInit);
-                load_state_to_htreg_8w_938(ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, 0, wave, r, g);
+                load_state_to_htreg<HtLayout::Contiguous>(ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, 0, wave, r, g);
             }
         }
 
@@ -3044,7 +2984,7 @@ void fwd_chunk_fused_ho_bv128_gfx938_kernel(FwdChunkHoArgs in_args) {
             const bool ht_bf16 = (args.paged.state_flags & kFwdStateFlagHtBf16) != 0;
             const std::int64_t ht_off = detail::resolve_state_elem_offset(
                 args.ht_ptr, epi_raw_seq, hv, nvh, args.paged, kFwdStateFlagPagedHt);
-            store_htreg_to_state_8w_938(ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, 0, wave, r, g);
+            store_htreg_to_state<HtLayout::Contiguous>(ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, 0, wave, r, g);
         }
         return;
     } else
@@ -3079,14 +3019,14 @@ void fwd_chunk_fused_ho_bv128_gfx938_kernel(FwdChunkHoArgs in_args) {
                 const std::int64_t seg_h0_off =
                     (static_cast<std::int64_t>(owner) * static_cast<std::int64_t>(nvh) +
                      static_cast<std::int64_t>(hv)) * 16384LL;
-                load_state_to_htreg_936<HtLayout936::Interleaved>(
+                load_state_to_htreg<HtLayout::Interleaved>(
                     ht_reg, args.cp.segment_h0, seg_h0_off, false, svf, 0, wave, r, g);
             } else {
                 const bool is_bf16 = (args.paged.state_flags & kFwdStateFlagInitBf16) != 0;
                 const std::int64_t init_off = detail::resolve_state_elem_offset(
                     args.initial_state_ptr, prim::readfirstlane(lds.epilogue_meta[0]),
                     hv, nvh, args.paged, kFwdStateFlagPagedInit);
-                load_state_to_htreg_936<HtLayout936::Interleaved>(
+                load_state_to_htreg<HtLayout::Interleaved>(
                     ht_reg, args.initial_state_ptr, init_off, is_bf16, svf, 0, wave, r, g);
             }
         }
@@ -3484,7 +3424,7 @@ void fwd_chunk_fused_ho_bv128_gfx938_kernel(FwdChunkHoArgs in_args) {
             const bool ht_bf16 = (args.paged.state_flags & kFwdStateFlagHtBf16) != 0;
             const std::int64_t ht_off = detail::resolve_state_elem_offset(
                 args.ht_ptr, epi_raw_seq, hv, nvh, args.paged, kFwdStateFlagPagedHt);
-            store_htreg_to_state_936<HtLayout936::Interleaved>(
+            store_htreg_to_state<HtLayout::Interleaved>(
                 ht_reg, args.ht_ptr, ht_off, ht_bf16, epi_svf, 0, wave, r, g);
         }
         return;
