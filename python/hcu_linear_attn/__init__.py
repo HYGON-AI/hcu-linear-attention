@@ -35,7 +35,13 @@ from ._c_api import (
     set_library,
 )
 
-__version__ = "0.1.0"
+from importlib import metadata as _importlib_metadata
+
+_DEFAULT_VERSION = "0.1.0"
+try:
+    __version__ = _importlib_metadata.version("hcu-linear-attention")
+except _importlib_metadata.PackageNotFoundError:
+    __version__ = _DEFAULT_VERSION
 
 __all__ = [
     "__version__",
