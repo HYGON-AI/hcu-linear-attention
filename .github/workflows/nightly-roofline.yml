@@ -1,0 +1,302 @@
+name: Nightly Roofline
+
+on:
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+
+  # Shared read-only gates for pull requests, main and publication.
+  workflow_call:
+    inputs:
+      mode:
+        required: true
+        type: string
+    outputs:
+      tag:
+        value: ${{ jobs.stage0.outputs.tag }}
+
+permissions:
+  contents: read
+
+env:
+  WHEEL_STAGING_ROOT: /ci_public/hcu-linear-attention/hcu-wheel-staging/${{ github.repository_owner }}_${{ github.event.repository.name }}
+  WHEEL_STAGING_DIR: /ci_public/hcu-linear-attention/hcu-wheel-staging/${{ github.repository_owner }}_${{ github.event.repository.name }}/run-${{ github.run_id }}
+
+jobs:
+  stage0:
+    name: Host and source gates    
+    runs-on: hygon-cpu
+    timeout-minutes: 15
+    outputs:
+      perf: ${{ steps.plan.outputs.perf }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/head', github.event.pull_request.number) || '' }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify pinned PR commit
+        if: github.event_name == 'pull_request_target'
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - id: plan
+        name: Select benchmarks and release version
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          PERF_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:perf') }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -eu
+          if [[ -n "$BASE" ]]; then
+            if [[ "$PERF_LABEL" == true ]]; then
+              echo perf=true >> "$GITHUB_OUTPUT"
+            else
+              git cat-file -e "${BASE}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE"
+              git diff --quiet "$BASE...$HEAD" -- csrc/ || {
+                [[ $? == 1 ]] || exit 1
+                echo perf=true >> "$GITHUB_OUTPUT"
+              }
+            fi
+          elif [[ "$MODE" == release ]]; then
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              tag=$GITHUB_REF_NAME
+            else
+              tag=$(python3 -c 'import setup; print("v" + setup.BASE_VERSION)')
+            fi
+            [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(rc(0|[1-9][0-9]*))?$ ]]
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Host ABI, Python and VRAM
+        run: bash ci/host.sh
+
+      - name: Formal Gate 1
+        run: |
+          for arch in gfx938 gfx936; do
+            hcu-formal-accept --target . --arch "$arch" --fail-on-hazard \
+              --json-out "reports/formal_g1_$arch.json" --md-out "reports/formal_g1_$arch.md"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: host-reports
+          path: reports/
+          retention-days: 21
+          overwrite: true
+
+  stage1:
+    name: Build gfx${{ matrix.gfx }}
+    needs: stage0
+    runs-on: build-cpu
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        gfx: [938, 936]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/head', github.event.pull_request.number) || '' }}
+          persist-credentials: false
+      - name: Verify pinned PR commit
+        if: github.event_name == 'pull_request_target'
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Compile, audit ISA and ABI, package
+        env:
+          EXPECT_TAG: ${{ needs.stage0.outputs.tag }}
+        run: bash ci/build.sh ${{ matrix.gfx }}
+
+      - name: Formal Gate 2 and checksums
+        run: |
+          arch=gfx${{ matrix.gfx }}
+          hcu-formal-accept --target bundle/libhcu_linear_attn.so --arch "$arch" --fail-on-hazard \
+            --llvm-bin-dir "${ROCM_PATH:-/opt/rocm}/llvm/bin" \
+            --json-out "reports/formal_g2_$arch.json" --md-out "reports/formal_g2_$arch.md"
+          cd bundle
+          sha256sum BUILD_INFO.txt libhcu_linear_attn.so test_* packages/* > SHA256SUMS
+
+      - name: Stage bundle to shared storage
+        run: |
+          dest="$WHEEL_STAGING_DIR/bundle-gfx${{ matrix.gfx }}"
+          rm -rf "$dest"
+          mkdir -p "$WHEEL_STAGING_DIR"
+          cp -a bundle "$dest"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-reports-gfx${{ matrix.gfx }}
+          path: reports/
+          retention-days: 21
+          overwrite: true
+
+  package:
+    name: Package wheel
+    needs: [stage0, stage1]
+    runs-on: hygon-cpu
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/head', github.event.pull_request.number) || '' }}
+          persist-credentials: false
+      - name: Verify pinned PR commit
+        if: github.event_name == 'pull_request_target'
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Build multi-arch wheel (gfx938 + gfx936)
+        env:
+          EXPECT_TAG: ${{ needs.stage0.outputs.tag }}
+        run: bash ci/package_wheel.sh
+
+  stage2:
+    name: Verify gfx${{ matrix.gfx }}
+    needs: [stage1, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: hygon_bw1100_1card
+            gfx: 938
+          - runner: hygon_bw1000_1card
+            gfx: 936
+    runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: silicon-gfx${{ matrix.gfx }}
+      cancel-in-progress: false
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/head', github.event.pull_request.number) || '' }}
+          persist-credentials: false
+      - name: Verify pinned PR commit
+        if: github.event_name == 'pull_request_target'
+        working-directory: source
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Copy staged binaries and wheel
+        run: |
+          cp -a "$WHEEL_STAGING_DIR/bundle-gfx${{ matrix.gfx }}" source/candidate
+          cp -a "$WHEEL_STAGING_DIR/wheel-bundle" source/wheel
+
+      - name: FP64, installed wheel, GPU pytest and driver health
+        working-directory: source
+        env:
+          CANDIDATE_SHA: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
+        run: bash ci/silicon.sh gfx${{ matrix.gfx }} verify
+
+      - name: Stage silicon verification receipts
+        run: |
+          dest="$WHEEL_STAGING_DIR/silicon-gfx${{ matrix.gfx }}"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          cp source/reports/verified.sha256 source/reports/verified_wheel.sha256 "$dest/"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: silicon-gfx${{ matrix.gfx }}
+          path: source/reports/
+          retention-days: 21
+          if-no-files-found: error
+          overwrite: true
+
+      - if: always()
+        run: rm -rf -- "$GITHUB_WORKSPACE/source"
+
+  stage3:
+    name: Performance gfx${{ matrix.gfx }}
+    needs: [stage0, stage2]
+    if: needs.stage0.outputs.perf == 'true' || inputs.mode == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: hygon_bw1100_1card
+            gfx: 938
+          - runner: hygon_bw1000_1card
+            gfx: 936
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      actions: read
+      contents: read
+    concurrency:
+      group: silicon-gfx${{ matrix.gfx }}
+      cancel-in-progress: false
+    timeout-minutes: ${{ !inputs.mode && 120 || 15 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/head', github.event.pull_request.number) || '' }}
+          persist-credentials: false
+
+      - name: Verify pinned PR commit
+        if: github.event_name == 'pull_request_target'
+        working-directory: source
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Copy staged candidate binaries and wheel
+        run: |
+          cp -a "$WHEEL_STAGING_DIR/bundle-gfx${{ matrix.gfx }}" source/candidate
+          cp -a "$WHEEL_STAGING_DIR/wheel-bundle" source/wheel
+
+      - id: baseline
+        if: github.event_name == 'pull_request_target'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const {data} = await github.rest.actions.listWorkflowRuns({
+              ...context.repo, workflow_id: 'operator-ci.yml',
+              branch: 'main', status: 'success', per_page: 20
+            })
+            const run = data.workflow_runs.find(r => r.event === 'push' || r.event === 'workflow_dispatch')
+            if (!run) throw Error('No successful main build. Run Operator CI on main first.')
+            core.setOutput('run', run.id)
+            core.setOutput('sha', run.head_sha)
+
+      - name: Copy staged baseline binaries and wheel
+        if: github.event_name == 'pull_request_target'
+        env:
+          BASE_RUN_ID: ${{ steps.baseline.outputs.run }}
+        run: |
+          base_dir="$WHEEL_STAGING_ROOT/run-$BASE_RUN_ID"
+          test -d "$base_dir/bundle-gfx${{ matrix.gfx }}"
+          test -d "$base_dir/wheel-bundle"
+          cp -a "$base_dir/bundle-gfx${{ matrix.gfx }}" source/base
+          cp -a "$base_dir/wheel-bundle" source/base-wheel
+
+      - name: Interleaved A/B or full Roofline
+        working-directory: source
+        env:
+          BASE_SHA: ${{ steps.baseline.outputs.sha }}
+          CANDIDATE_SHA: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
+        run: bash ci/silicon.sh gfx${{ matrix.gfx }} ${{ !inputs.mode && 'nightly' || 'compare' }}
+        
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: performance-gfx${{ matrix.gfx }}
+          path: source/reports/
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+      - if: always()
+        run: rm -rf -- "$GITHUB_WORKSPACE/source"

@@ -31,7 +31,7 @@ import time
 from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(REPO_ROOT / "python"))
+sys.path.insert(0, os.environ.get("HCU_LA_BENCH_PYTHON", str(REPO_ROOT / "python")))
 sys.path.insert(0, str(REPO_ROOT / "tests" / "gdn" / "fwd"))
 sys.path.insert(0, str(REPO_ROOT / "tests" / "gdn" / "bwd"))
 
@@ -1829,7 +1829,7 @@ def bench_super_decode_suite_torch(
         ssm_states0 = torch_mod.randn((num_slots, hv, 128, 128), dtype=torch_mod.bfloat16, device="cuda") * 0.01
         norm_weight = torch_mod.ones((128,), dtype=torch_mod.bfloat16, device="cuda")
         cache_indices = torch_mod.arange(B, dtype=torch_mod.int32, device="cuda")
-        out = torch_mod.empty((B, hv, 128), dtype=torch_mod.bfloat16, device="cuda")
+        out = torch_mod.zeros((B, hv, 128), dtype=torch_mod.bfloat16, device="cuda")
 
         # Verify single step against Triton 4-op chain BEFORE repeated in-place timing mutates state
         tr_rel_l2_y = None
@@ -1872,6 +1872,8 @@ def bench_super_decode_suite_torch(
             timings = _measure_gpu_ms(
                 torch_mod, _call_super, mode=mode, warmup=warmup, iters=iters, flusher=flusher
             )
+            if not torch_mod.isfinite(out).all().item() or not out.count_nonzero().item():
+                raise RuntimeError("SuperDecode returned non-finite or all-zero output")
         except Exception as exc:
             rows.append({"suite": "super_decode", "shape": f"B={B},Hq={hq},Hv={hv},bf16", "status": f"ERROR: {exc}"})
             continue
@@ -2602,6 +2604,7 @@ class HipCtypesRuntime:
     """Minimal ABI-stable ctypes wrapper over the HIP runtime for PyTorch-free silicon benchmarks."""
 
     HIP_MEMCPY_H2D = 1
+    HIP_MEMCPY_D2H = 2
     HIP_MEMCPY_D2D = 3
     _HIP_RUNTIME_CANDIDATES = ("libamdhip64.so.7", "libamdhip64.so", "libamdhip64.so.6")
 
@@ -2704,6 +2707,17 @@ class HipCtypesRuntime:
             self.hip.hipMemcpyAsync(ctypes.c_void_p(dst_dev), ctypes.c_void_p(src_dev), nbytes, self.HIP_MEMCPY_D2D, None),
             "hipMemcpyAsync(D2D)",
         )
+
+    def check_bf16_output(self, ptr: int, elements: int) -> None:
+        words = (ctypes.c_uint16 * elements)()
+        self._chk(
+            self.hip.hipMemcpyAsync(ctypes.byref(words), ctypes.c_void_p(ptr),
+                                    ctypes.sizeof(words), self.HIP_MEMCPY_D2H, None),
+            "hipMemcpyAsync(D2H)",
+        )
+        self.sync()
+        if any(w & 0x7F80 == 0x7F80 for w in words) or not any(w & 0x7FFF for w in words):
+            raise RuntimeError("Decode returned non-finite or all-zero output")
 
     def memset(self, dst_dev: int, val: int, nbytes: int) -> None:
         self._chk(self.hip.hipMemsetAsync(ctypes.c_void_p(dst_dev), val, nbytes, None), "hipMemsetAsync")
@@ -2862,6 +2876,9 @@ def run_hip_ctypes_benchmarks(
                     d_k = rt.malloc(B * hq * 128 * 2)
                     d_v = rt.malloc(B * hv * 128 * 2)
                     d_o = rt.malloc(B * hv * 128 * 2)
+                    # Repeated byte 0x3d gives a small, nonzero finite BF16 input.
+                    for ptr, heads in ((d_q, hq), (d_k, hq), (d_v, hv)):
+                        rt.memset(ptr, 0x3D, B * heads * 128 * 2)
                     d_g = rt.malloc(B * hv * 4, zero=False)
                     d_b = rt.malloc(B * hv * 4, zero=False)
                     rt.fill_f32(d_g, B * hv, -0.05)
@@ -2906,6 +2923,7 @@ def run_hip_ctypes_benchmarks(
                             lambda: int(lib.recurrent_run(p, 0)),
                             mode=args.mode, warmup=args.warmup, iters=args.iters, l2_buf=l2_buf, l2_bytes=l2_bytes,
                         )
+                        rt.check_bf16_output(d_o, B * hv * 128)
                         min_bytes = (
                             2 * B * hv * 128 * 128 * sd_bytes
                             + 2 * B * hq * 128 * 2

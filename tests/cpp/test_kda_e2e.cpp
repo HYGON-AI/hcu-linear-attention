@@ -2304,7 +2304,15 @@ void run_benchmarks(const std::string& mode, const std::string& filter,
             p.o_ptr = do_;
             p.intermediate_states_out_ptr = dinter;
 
+            HIP_CHECK(hipMemset(do_, 0, v_elems * 2u));
             const BenchStats st = measure_l2_flushed([&]() { return hcu_la_recurrent_run(&p, nullptr); }, d_l2, kL2FlushU64, warmup, iters);
+            std::vector<std::uint16_t> output(v_elems);
+            HIP_CHECK(hipMemcpy(output.data(), do_, v_elems * 2u, hipMemcpyDeviceToHost));
+            if (!std::all_of(output.begin(), output.end(), [](std::uint16_t x) { return std::isfinite(bf16_to_f32(x)); }) ||
+                std::none_of(output.begin(), output.end(), [](std::uint16_t x) { return bf16_to_f32(x) != 0.0f; })) {
+                std::fprintf(stderr, "[FAIL] %s non-finite or all-zero output\n", s.name);
+                std::exit(4);
+            }
             const double useful_bytes =
                 static_cast<double>(pool_bytes) * static_cast<double>(1 + (s.commit != 0 ? 1 : 0)) +
                 static_cast<double>(inter_bytes) +
