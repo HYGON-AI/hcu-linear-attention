@@ -172,7 +172,8 @@ __device__ __forceinline__ std::uint16_t bf16_rne_fast(float f) {
 }
 
 __device__ __forceinline__ std::uint32_t bf16_rne_hi16(float f) {
-    return __float_as_uint(f) + 0x8000u;
+    const std::uint32_t u = __float_as_uint(f);
+    return u + 0x7FFFu + ((u >> 16) & 1u);
 }
 
 __device__ __forceinline__ prim::vec4_bf16 pack_f32x4_bf16(prim::vec4_fp32 x) {

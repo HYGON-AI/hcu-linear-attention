@@ -105,6 +105,21 @@ def _assert_oracle_close(name: str, actual: Tensor, ref: Tensor, rms_limit: floa
     assert rms <= rms_limit, f"{name}: norm_rms={rms:.6g} > {rms_limit} (max_abs={max_abs:.6g})"
 
 
+def poison_gpu_allocator_with_nan(device: "torch.device", mb: int = 32) -> None:
+    """Fill and release a GPU scratch buffer with NaN bytes so allocator reuse exposes uninitialized reads."""
+    n_elems = (mb * 1024 * 1024) // 4
+    poison = torch.empty(n_elems, device=device, dtype=torch.float32)
+    poison.fill_(float("nan"))
+    del poison
+    torch.cuda.synchronize()
+
+
+def _assert_inputs_unchanged(tag: str, pairs: Sequence[Tuple[str, Tensor, Tensor]]) -> None:
+    """Assert bit-exact immutability of every read-only training input tensor across FWD+BWD."""
+    for name, current, snapshot in pairs:
+        assert torch.equal(current.detach(), snapshot), f"{tag}: read-only input `{name}` was mutated in-place!"
+
+
 def fp64_gdn_kda_reference(
     *,
     is_kda: bool,
@@ -713,7 +728,8 @@ def test_gpu_gdn_autograd_fp64_oracle(ckpt_mode, use_l2norm, t_seq, corr_k):
     do_raw = (torch.randn(b, t_seq, hv, dv, device=device) * 0.3).to(torch.bfloat16)
     dht_raw = torch.randn(b, hv, dk, dv, device=device, dtype=torch.float32) * 0.15
 
-    # Run 2 passes to verify bit-exact repeatability
+    # Run 2 passes under NaN-poisoned allocator to verify bit-exact repeatability & input immutability
+    poison_gpu_allocator_with_nan(device, mb=32)
     grads_passes = []
     outs_passes = []
     for _ in range(2):
@@ -723,6 +739,8 @@ def test_gpu_gdn_autograd_fp64_oracle(ckpt_mode, use_l2norm, t_seq, corr_k):
         g = g_raw.clone().requires_grad_(True)
         beta = beta_raw.clone().requires_grad_(True)
         h0 = h0_raw.clone().requires_grad_(True)
+        do_in = do_raw.clone()
+        dht_in = dht_raw.clone()
         o, ht = chunk_gated_delta_rule(
             q,
             k,
@@ -736,8 +754,21 @@ def test_gpu_gdn_autograd_fp64_oracle(ckpt_mode, use_l2norm, t_seq, corr_k):
             checkpoint_mode=ckpt_mode,
         )
         assert ht is not None
-        torch.autograd.backward((o, ht), (do_raw, dht_raw))
+        torch.autograd.backward((o, ht), (do_in, dht_in))
         torch.cuda.synchronize()
+        _assert_inputs_unchanged(
+            "GDN",
+            [
+                ("q", q, q_raw),
+                ("k", k, k_raw),
+                ("v", v, v_raw),
+                ("g", g, g_raw),
+                ("beta", beta, beta_raw),
+                ("h0", h0, h0_raw),
+                ("do", do_in, do_raw),
+                ("dht", dht_in, dht_raw),
+            ],
+        )
         outs_passes.append((o.detach().clone(), ht.detach().clone()))
         grads_passes.append(tuple(t.grad.detach().clone() for t in (q, k, v, g, beta, h0)))
 
@@ -799,6 +830,7 @@ def test_gpu_kda_autograd_fp64_oracle(ckpt_mode, use_l2norm, varlen):
     do_raw = (torch.randn(b, t_seq, hv, dv, device=device) * 0.28).to(torch.bfloat16)
     dht_raw = torch.randn(nseq, hv, dk, dv, device=device, dtype=torch.float32) * 0.15
 
+    poison_gpu_allocator_with_nan(device, mb=32)
     outs_passes = []
     grads_passes = []
     for _ in range(2):
@@ -808,6 +840,8 @@ def test_gpu_kda_autograd_fp64_oracle(ckpt_mode, use_l2norm, varlen):
         g = g_raw.clone().requires_grad_(True)
         beta = beta_raw.clone().requires_grad_(True)
         h0 = h0_raw.clone().requires_grad_(True)
+        do_in = do_raw.clone()
+        dht_in = dht_raw.clone()
         o, ht = chunk_kda(
             q,
             k,
@@ -823,8 +857,21 @@ def test_gpu_kda_autograd_fp64_oracle(ckpt_mode, use_l2norm, varlen):
             checkpoint_mode=ckpt_mode,
         )
         assert ht is not None
-        torch.autograd.backward((o, ht), (do_raw, dht_raw))
+        torch.autograd.backward((o, ht), (do_in, dht_in))
         torch.cuda.synchronize()
+        _assert_inputs_unchanged(
+            "KDA",
+            [
+                ("q", q, q_raw),
+                ("k", k, k_raw),
+                ("v", v, v_raw),
+                ("g", g, g_raw),
+                ("beta", beta, beta_raw),
+                ("h0", h0, h0_raw),
+                ("do", do_in, do_raw),
+                ("dht", dht_in, dht_raw),
+            ],
+        )
         outs_passes.append((o.detach().clone(), ht.detach().clone()))
         grads_passes.append(tuple(t.grad.detach().clone() for t in (q, k, v, g, beta, h0)))
 
@@ -1248,6 +1295,7 @@ def test_gpu_gdn2_autograd_fp64_oracle(ckpt_mode, safe_gate, varlen):
     do_raw = (torch.randn(b, t_seq, hv, dv, device=device) * 0.28).to(torch.bfloat16)
     dht_raw = torch.randn(nseq, hv, dk, dv, device=device, dtype=torch.float32) * 0.15
 
+    poison_gpu_allocator_with_nan(device, mb=32)
     outs_passes = []
     grads_passes = []
     for _ in range(2):
@@ -1258,6 +1306,8 @@ def test_gpu_gdn2_autograd_fp64_oracle(ckpt_mode, safe_gate, varlen):
         beta = beta_raw.clone().requires_grad_(True)
         w = w_raw.clone().requires_grad_(True)
         h0 = h0_raw.clone().requires_grad_(True)
+        do_in = do_raw.clone()
+        dht_in = dht_raw.clone()
         o, ht = chunk_gdn2(
             q,
             k,
@@ -1277,8 +1327,22 @@ def test_gpu_gdn2_autograd_fp64_oracle(ckpt_mode, safe_gate, varlen):
             checkpoint_mode=ckpt_mode,
         )
         assert ht is not None
-        torch.autograd.backward((o, ht), (do_raw, dht_raw))
+        torch.autograd.backward((o, ht), (do_in, dht_in))
         torch.cuda.synchronize()
+        _assert_inputs_unchanged(
+            "GDN2",
+            [
+                ("q", q, q_raw),
+                ("k", k, k_raw),
+                ("v", v, v_raw),
+                ("g", g, g_raw),
+                ("beta", beta, beta_raw),
+                ("w", w, w_raw),
+                ("h0", h0, h0_raw),
+                ("do", do_in, do_raw),
+                ("dht", dht_in, dht_raw),
+            ],
+        )
         outs_passes.append((o.detach().clone(), ht.detach().clone()))
         grads_passes.append(tuple(t.grad.detach().clone() for t in (q, k, v, g, beta, w, h0)))
 
@@ -1435,3 +1499,151 @@ def test_gpu_gdn2_bwd_cold_rescue_and_high_gva_regression():
     torch.cuda.synchronize()
     expected_dd = (do_pad[0, 0:28].float() * v_pad[0, 0:28].float()).sum(dim=(0, 2))
     _assert_oracle_close("Mamba2.varlen_padded.dD", dd_t.grad, expected_dd.cpu().to(torch.float64), 0.01)
+
+
+@gpu_only
+@pytest.mark.parametrize("variant", ["gdn", "kda", "gdn2"])
+@pytest.mark.parametrize("regime", ["const_v", "large_scale", "bf16_even_tie", "noncontig_views"])
+def test_gpu_adversarial_edge_regimes_immutability_and_nan_poison(variant, regime):
+    """Adversarial distribution, BF16 RNE even-midpoint tie, non-contiguous view, NaN-poison & immutability gate."""
+    device = torch.device("cuda")
+    torch.manual_seed(20261229)
+    poison_gpu_allocator_with_nan(device, mb=32)
+
+    b, t_seq, hq, hv, dk, dv = 1, 65, 2, 4, 128, 128
+    scale = 1.0 / math.sqrt(dk)
+    use_l2norm = True
+
+    if regime == "const_v":
+        q_raw = (torch.randn(b, t_seq, hq, dk, device=device) * 0.3).to(torch.bfloat16)
+        k_raw = (torch.randn(b, t_seq, hq, dk, device=device) * 0.3).to(torch.bfloat16)
+        v_raw = torch.full((b, t_seq, hv, dv), 0.75, device=device, dtype=torch.bfloat16)
+        do_raw = (torch.randn(b, t_seq, hv, dv, device=device) * 0.3).to(torch.bfloat16)
+    elif regime == "large_scale":
+        scale = 4.0 / math.sqrt(dk)
+        q_raw = (torch.randn(b, t_seq, hq, dk, device=device) * 0.5).to(torch.bfloat16)
+        k_raw = (torch.randn(b, t_seq, hq, dk, device=device) * 0.5).to(torch.bfloat16)
+        v_raw = (torch.randn(b, t_seq, hv, dv, device=device) * 0.5).to(torch.bfloat16)
+        do_raw = (torch.randn(b, t_seq, hv, dv, device=device) * 0.5).to(torch.bfloat16)
+    elif regime == "bf16_even_tie":
+        # Construct exact FP32 outputs/gradients landing on BF16 even-midpoint ties (1.0 + 2^-8 = 1.00390625 = 0x3F808000):
+        # round-half-up (+0x8000u) biases EVERY lane to 1.0078125 (+0.39% systematic drift), whereas true RNE rounds to 1.0!
+        use_l2norm = False
+        scale = 1.0
+        t_seq = 64
+        q_raw = torch.zeros(b, t_seq, hq, dk, device=device, dtype=torch.bfloat16)
+        k_raw = torch.zeros(b, t_seq, hq, dk, device=device, dtype=torch.bfloat16)
+        q_raw[..., 0] = 1.0
+        k_raw[..., 0] = 1.0
+        v_raw = torch.full((b, t_seq, hv, dv), 1.0, device=device, dtype=torch.bfloat16)
+        do_raw = torch.full((b, t_seq, hv, dv), 1.0, device=device, dtype=torch.bfloat16)
+    else:  # noncontig_views
+        fused_qkv = (torch.randn(b, t_seq, hq + hq + hv, dk, device=device) * 0.3).to(torch.bfloat16)
+        q_raw = fused_qkv[:, :, :hq, :]
+        k_raw = fused_qkv[:, :, hq : 2 * hq, :]
+        v_raw = fused_qkv[:, :, 2 * hq :, :]
+        do_raw = (torch.randn(b, hv, t_seq, dv, device=device) * 0.3).to(torch.bfloat16).transpose(1, 2)
+        assert not q_raw.is_contiguous() and not v_raw.is_contiguous() and not do_raw.is_contiguous()
+
+    w_raw = None
+    if variant == "gdn":
+        g_raw = (
+            torch.zeros(b, t_seq, hv, device=device, dtype=torch.float32)
+            if regime == "bf16_even_tie"
+            else (-torch.rand(b, t_seq, hv, device=device, dtype=torch.float32) * 0.35 - 0.02)
+        )
+        beta_raw = (
+            torch.full((b, t_seq, hv), 1.0 / 256.0, device=device, dtype=torch.float32)
+            if regime == "bf16_even_tie"
+            else (torch.rand(b, t_seq, hv, device=device, dtype=torch.float32) * 0.7 + 0.1)
+        )
+    elif variant == "kda":
+        g_raw = (
+            torch.zeros(b, t_seq, hv, dk, device=device, dtype=torch.float32)
+            if regime == "bf16_even_tie"
+            else (-torch.rand(b, t_seq, hv, dk, device=device, dtype=torch.float32) * 0.35 - 0.02)
+        )
+        beta_raw = (
+            torch.full((b, t_seq, hv), 0.25, device=device, dtype=torch.bfloat16)
+            if regime == "bf16_even_tie"
+            else (torch.rand(b, t_seq, hv, device=device, dtype=torch.float32) * 0.7 + 0.1).to(torch.bfloat16)
+        )
+    else:  # gdn2
+        g_raw = (
+            torch.zeros(b, t_seq, hv, dk, device=device, dtype=torch.float32)
+            if regime == "bf16_even_tie"
+            else (-torch.rand(b, t_seq, hv, dk, device=device, dtype=torch.float32) * 0.35 - 0.02)
+        )
+        beta_raw = (
+            torch.full((b, t_seq, hv, dk), 1.0 / 256.0, device=device, dtype=torch.float32)
+            if regime == "bf16_even_tie"
+            else (torch.rand(b, t_seq, hv, dk, device=device, dtype=torch.float32) * 0.6 + 0.1)
+        )
+        w_raw = (
+            torch.full((b, t_seq, hv, dv), 1.0 / 256.0, device=device, dtype=torch.float32)
+            if regime == "bf16_even_tie"
+            else (torch.rand(b, t_seq, hv, dv, device=device, dtype=torch.float32) * 0.6 + 0.1)
+        )
+
+    q_snap = q_raw.detach().clone()
+    k_snap = k_raw.detach().clone()
+    v_snap = v_raw.detach().clone()
+    g_snap = g_raw.detach().clone()
+    b_snap = beta_raw.detach().clone()
+    w_snap = w_raw.detach().clone() if w_raw is not None else None
+    do_snap = do_raw.detach().clone()
+
+    if regime == "noncontig_views":
+        fused_leaf = fused_qkv.clone()
+        q = fused_leaf[:, :, :hq, :].detach().requires_grad_(True)
+        k = fused_leaf[:, :, hq : 2 * hq, :].detach().requires_grad_(True)
+        v = fused_leaf[:, :, 2 * hq :, :].detach().requires_grad_(True)
+        do_in = do_raw.transpose(1, 2).clone().transpose(1, 2)
+    else:
+        q = q_raw.clone().requires_grad_(True)
+        k = k_raw.clone().requires_grad_(True)
+        v = v_raw.clone().requires_grad_(True)
+        do_in = do_raw.clone()
+    g = g_raw.clone().requires_grad_(True)
+    beta = beta_raw.clone().requires_grad_(True)
+    w = w_raw.clone().requires_grad_(True) if w_raw is not None else None
+
+    if variant == "gdn":
+        o, _ = chunk_gated_delta_rule(q, k, v, g, beta, scale=scale, use_qk_l2norm_in_kernel=use_l2norm)
+    elif variant == "kda":
+        o, _ = chunk_kda(q, k, v, g, beta, scale=scale, use_qk_l2norm_in_kernel=use_l2norm)
+    else:
+        assert w is not None
+        o, _ = chunk_gdn2(q, k, v, g, beta, w, scale=scale, use_qk_l2norm=use_l2norm, safe_gate=False)
+    o.backward(do_in)
+    torch.cuda.synchronize()
+
+    pairs = [("q", q, q_snap), ("k", k, k_snap), ("v", v, v_snap), ("g", g, g_snap), ("beta", beta, b_snap), ("do", do_in, do_snap)]
+    if w is not None and w_snap is not None:
+        pairs.append(("w", w, w_snap))
+    _assert_inputs_unchanged(f"{variant}.{regime}", pairs)
+
+    rq = q_snap.cpu().to(torch.float64).requires_grad_(True)
+    rk = k_snap.cpu().to(torch.float64).requires_grad_(True)
+    rv = v_snap.cpu().to(torch.float64).requires_grad_(True)
+    rg = g_snap.cpu().to(torch.float64).requires_grad_(True)
+    rb = b_snap.cpu().to(torch.float64).requires_grad_(True)
+    if variant == "gdn2":
+        assert w_snap is not None and w is not None
+        rw = w_snap.cpu().to(torch.float64).requires_grad_(True)
+        ro, _ = fp64_gdn2_reference(q=rq, k=rk, v=rv, g=rg, beta=rb, write_w=rw, scale=scale, use_qk_l2norm=use_l2norm)
+    else:
+        rw = None
+        ro, _ = fp64_gdn_kda_reference(
+            is_kda=(variant == "kda"), q=rq, k=rk, v=rv, g=rg, beta=rb, scale=scale, use_qk_l2norm=use_l2norm
+        )
+    ro.backward(do_snap.cpu().to(torch.float64))
+
+    _assert_oracle_close(f"{variant}.{regime}.O", o, ro, 0.008)
+    _assert_oracle_close(f"{variant}.{regime}.dQ", q.grad, rq.grad, 0.008)
+    _assert_oracle_close(f"{variant}.{regime}.dK", k.grad, rk.grad, 0.008)
+    _assert_oracle_close(f"{variant}.{regime}.dV", v.grad, rv.grad, 0.008)
+    _assert_oracle_close(f"{variant}.{regime}.dG", g.grad, rg.grad, 0.02)
+    _assert_oracle_close(f"{variant}.{regime}.dBeta", beta.grad, rb.grad, 0.02)
+    if rw is not None and w is not None:
+        _assert_oracle_close(f"{variant}.{regime}.dW", w.grad, rw.grad, 0.02)
