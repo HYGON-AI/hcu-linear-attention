@@ -378,12 +378,11 @@ __device__ __forceinline__ __attribute__((address_space(1))) T* as_global_mut(vo
     return (__attribute__((address_space(1))) T*)(reinterpret_cast<std::uintptr_t>(p));
 }
 
-// 1-instruction hardware exp2/log2 (avoids LLVM's multi-op subnormal expansion).
+// 1-instruction hardware exp2/log2 via device builtins (avoids multi-op subnormal expansion
+// while preserving GCNHazardRecognizer visibility for VALU -> TRANS 1-wait-state hazards).
 __device__ __forceinline__ float hw_exp2_f32(float x) {
 #if defined(__gfx936__) || defined(__gfx938__)
-    float out;
-    asm("v_exp_f32_e32 %0, %1" : "=v"(out) : "v"(x));
-    return out;
+    return __builtin_amdgcn_exp2f(x);
 #else
     return prim::fast_exp2f(x);
 #endif
@@ -391,9 +390,7 @@ __device__ __forceinline__ float hw_exp2_f32(float x) {
 
 __device__ __forceinline__ float hw_log2_f32(float x) {
 #if defined(__gfx936__) || defined(__gfx938__)
-    float out;
-    asm("v_log_f32_e32 %0, %1" : "=v"(out) : "v"(x));
-    return out;
+    return __builtin_amdgcn_logf(x);
 #else
     return prim::fast_log2f(x);
 #endif

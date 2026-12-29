@@ -66,12 +66,11 @@ namespace detail {
 
 inline constexpr float kLog2E = 1.4426950408889634F;
 
-// 1-instruction hardware exp2(x) via v_exp_f32_e32 (eliminates LLVM's 8-op subnormal expansion).
+// 1-instruction hardware exp2(x) via compiler builtin (emits v_exp_f32_e32 without
+// 8-op subnormal expansion while preserving GCNHazardRecognizer visibility for VALU -> TRANS).
 __device__ __forceinline__ float hw_exp2_f32(float x) {
 #if defined(__gfx936__) || defined(__gfx938__)
-    float out;
-    asm("v_exp_f32_e32 %0, %1" : "=v"(out) : "v"(x));
-    return out;
+    return __builtin_amdgcn_exp2f(x);
 #else
     return prim::fast_exp2f(x);
 #endif

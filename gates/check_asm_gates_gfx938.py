@@ -111,6 +111,25 @@ FORBIDDEN_GFX936_ONLY_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
 
 ATOMIC_MEM_RE = re.compile(r"\b(?:global|buffer|flat)_atomic\w*\b")
 
+TRANS_OP_RE = re.compile(r"^v_(?:exp|log|rcp|rsq|sqrt|sin|cos)_\S*")
+MLOAD32_RE = re.compile(r"^matrix_load_32x32\w*\b")
+SNOP_RE = re.compile(r"^s_nop\s+(\d+)\b")
+VGPR_RANGE_RE = re.compile(r"\bv\[(\d+):(\d+)\]")
+VGPR_SINGLE_RE = re.compile(r"(?<![a-zA-Z0-9_])v(\d+)\b")
+
+
+def _parse_vgpr_set(tok: str) -> set[int]:
+    m_rng = VGPR_RANGE_RE.search(tok)
+    if m_rng:
+        lo, hi = int(m_rng.group(1)), int(m_rng.group(2))
+        if hi >= lo and (hi - lo) <= 32:
+            return set(range(lo, hi + 1))
+        return set()
+    m_one = VGPR_SINGLE_RE.search(tok)
+    if m_one:
+        return {int(m_one.group(1))}
+    return set()
+
 LGKM_OP_RE = re.compile(r"^\s*(?:ds_(?:read|write|swizzle|bpermute|permute|consume|append)|s_load)\S*")
 WAIT_RE = re.compile(r"\bs_waitcnt\b(.*)$")
 LGKMCNT_RE = re.compile(r"\blgkmcnt\((\d+)\)")
@@ -362,6 +381,8 @@ def parse_asm_kernels(asm_text: str, arch: str = "gfx938") -> dict[str, dict]:
             "max_queued_lgkm": 0,
             "rfl_sext_hits": [],
             "mmac_divergent_hits": [],
+            "valu_trans_hits": [],
+            "mload_nop_hits": [],
             "atomic_hits": [],
             "v_writelane_b32": 0,
             "v_readlane_b32": 0,
@@ -390,6 +411,7 @@ def parse_asm_kernels(asm_text: str, arch: str = "gfx938") -> dict[str, dict]:
         max_queued_lgkm = 0
         inst_count = 0
         in_divergent_exec = False
+        prev_code = ""
         rfl_regs: dict[str, int] = {}
         pending_sext: dict[str, tuple[int, str, int]] = {}
 
@@ -401,6 +423,7 @@ def parse_asm_kernels(asm_text: str, arch: str = "gfx938") -> dict[str, dict]:
                 queued_lgkm = 0
                 unknown_entry = True
                 in_divergent_exec = False
+                prev_code = ""
                 rfl_regs.clear()
                 pending_sext.clear()
                 continue
@@ -408,6 +431,32 @@ def parse_asm_kernels(asm_text: str, arch: str = "gfx938") -> dict[str, dict]:
                 continue
 
             inst_count += 1
+
+            # Check 0-wait-state VALU -> TRANS (v_exp/v_log/v_rcp/v_rsq/v_sqrt/v_sin/v_cos) hazard
+            # (catches raw inline asm trans ops bypassing GCNHazardRecognizer).
+            if prev_code and TRANS_OP_RE.match(code):
+                cur_parts = [t for t in re.split(r"[,\s]+", code) if t]
+                prev_parts = [t for t in re.split(r"[,\s]+", prev_code) if t]
+                if (
+                    len(cur_parts) >= 3
+                    and len(prev_parts) >= 2
+                    and prev_parts[0].startswith("v_")
+                ):
+                    prev_dst = _parse_vgpr_set(prev_parts[1])
+                    if prev_dst:
+                        cur_src: set[int] = set()
+                        for tok in cur_parts[2:]:
+                            cur_src |= _parse_vgpr_set(tok)
+                        if prev_dst & cur_src:
+                            if len(info["valu_trans_hits"]) < 8:
+                                info["valu_trans_hits"].append(f"{prev_code} -> {code}")
+
+            # Check matrix_load_32x32_* explicit `s_nop 4` SALU wait-state guard
+            if MLOAD32_RE.match(code):
+                m_snop = SNOP_RE.match(prev_code)
+                if not m_snop or int(m_snop.group(1)) < 4:
+                    if len(info["mload_nop_hits"]) < 8:
+                        info["mload_nop_hits"].append(f"{prev_code or '<entry>'} -> {code}")
 
             # Check forbidden instructions
             for rule_id, pat, msg in patterns:
@@ -485,9 +534,12 @@ def parse_asm_kernels(asm_text: str, arch: str = "gfx938") -> dict[str, dict]:
             if BRANCH_RE.match(code):
                 queued_lgkm = 0
                 unknown_entry = not any(x in code for x in ("s_barrier", "s_endpgm"))
+                prev_code = ""
                 rfl_regs.clear()
                 pending_sext.clear()
                 continue
+
+            prev_code = code
 
             m_w = WAIT_RE.search(code)
             if m_w:
@@ -618,6 +670,16 @@ def audit_build_dir(
                 failures.append(
                     f"[ISA-MMAC-DIVERGENT] {name}: v_mmac_* sunken under divergent s_and_saveexec_b64 "
                     f"(missing convergent asm barrier) {info['mmac_divergent_hits'][:2]}"
+                )
+            if info["valu_trans_hits"]:
+                failures.append(
+                    f"[ISA-HAZARD-VALU-TRANS] {name}: 0-wait-state VALU -> TRANS hazard "
+                    f"(use compiler exp2f/logf builtins instead of raw inline asm) {info['valu_trans_hits'][:2]}"
+                )
+            if info["mload_nop_hits"]:
+                failures.append(
+                    f"[ISA-HAZARD-MLOAD-NOP] {name}: matrix_load_32x32_* missing preceding `s_nop 4` "
+                    f"{info['mload_nop_hits'][:2]}"
                 )
             if info["atomic_hits"] and (
                 asm_path.name.startswith(("kda_", "mamba2_", "gdp_", "gdn2_"))
@@ -837,10 +899,12 @@ class _SelfTest(unittest.TestCase):
         ok_938 = self._make_asm(
             "gfx938",
             "good_938_kernel",
-            "\tv_cvt_bf16_f32_e32 v0, v1\n\tmatrix_load_32x32_b16 s[0:3], s4 t lds\n\tv_mmac_f32_16x16x16_bf16 v[0:3], v[4:5], v[6:7], v[0:3]\n",
+            "\tv_cvt_bf16_f32_e32 v0, v1\n\ts_nop 4\n\tmatrix_load_32x32_b16 s[0:3], s4 t lds\n\tv_mmac_f32_16x16x16_bf16 v[0:3], v[4:5], v[6:7], v[0:3]\n",
         )
         p938 = parse_asm_kernels(ok_938, arch="gfx938")
         self.assertEqual(p938["good_938_kernel"]["forbidden_hits"], [])
+        self.assertEqual(p938["good_938_kernel"]["valu_trans_hits"], [])
+        self.assertEqual(p938["good_938_kernel"]["mload_nop_hits"], [])
         self.assertEqual(p938["good_938_kernel"]["mmac_bf16_ops"], 1)
 
         bad_hazards = self._make_asm(
@@ -848,10 +912,33 @@ class _SelfTest(unittest.TestCase):
             "hazard_kernel",
             "\ts_and_saveexec_b64 s[0:1], vcc\n"
             "\tv_mmac_f32_16x16x16_bf16 v[0:3], v[4:5], v[6:7], v[0:3] lit\n"
-            "\ts_or_b64 exec, exec, s[0:1]\n",
+            "\ts_or_b64 exec, exec, s[0:1]\n"
+            "\tv_sub_f32_e32 v50, s5, v50\n"
+            "\tv_exp_f32_e32 v53, v50\n"
+            "\tv_pk_mul_f32 v[40:41], v[40:41], v[10:11]\n"
+            "\tv_log_f32_e32 v42, v41\n"
+            "\ts_or_b32 s8, s71, 0x80000000\n"
+            "\tmatrix_load_32x32_b16 s[60:63], s8 lds\n",
         )
         ph = parse_asm_kernels(bad_hazards, arch="gfx938")["hazard_kernel"]
         self.assertEqual(len(ph["mmac_divergent_hits"]), 1)
+        self.assertEqual(len(ph["valu_trans_hits"]), 2)
+        self.assertEqual(len(ph["mload_nop_hits"]), 1)
+
+        ok_trans = self._make_asm(
+            "gfx938",
+            "ok_trans_kernel",
+            "\tv_sub_f32_e32 v50, s5, v50\n"
+            "\ts_nop 0\n"
+            "\tv_exp_f32_e32 v53, v50\n"
+            "\tv_sub_f32_e32 v54, s5, v55\n"
+            "\tv_exp_f32_e32 v56, v57\n"
+            "\ts_nop 4\n"
+            "\tmatrix_load_32x32_b16 s[60:63], s8 lds\n",
+        )
+        pt = parse_asm_kernels(ok_trans, arch="gfx938")["ok_trans_kernel"]
+        self.assertEqual(pt["valu_trans_hits"], [])
+        self.assertEqual(pt["mload_nop_hits"], [])
 
         # ROCm 7 CoV6 YAML regression test: nested `.args:` list items precede `.vgpr_count:`
         cov6_asm = (

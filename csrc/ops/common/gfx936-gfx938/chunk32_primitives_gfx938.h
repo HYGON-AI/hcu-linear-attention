@@ -134,9 +134,7 @@ __device__ __forceinline__ const __attribute__((address_space(3))) ArgsT* stage_
 
 __device__ __forceinline__ float hw_exp2(float x) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx938__))
-    float out;
-    asm("v_exp_f32_e32 %0, %1" : "=v"(out) : "v"(x));
-    return out;
+    return __builtin_amdgcn_exp2f(x);
 #else
     return prim::fast_exp2f(x);
 #endif
@@ -144,9 +142,7 @@ __device__ __forceinline__ float hw_exp2(float x) {
 
 __device__ __forceinline__ float hw_log2(float x) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx938__))
-    float out;
-    asm("v_log_f32_e32 %0, %1" : "=v"(out) : "v"(x));
-    return out;
+    return __builtin_amdgcn_logf(x);
 #else
     return prim::fast_log2f(x);
 #endif
