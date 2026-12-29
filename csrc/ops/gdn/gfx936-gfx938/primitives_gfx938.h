@@ -435,7 +435,7 @@ __device__ __forceinline__ Bf16x8 ds_read_mt16x32_bf16_alt2_gfx938(const void* l
     return out;
 }
 
-// MLS non-transposed 32x32 BF16 load to LDS (`lds_addr | 0x80000000`, no `t` modifier).
+// MLS non-transposed 32x32 BF16 load to LDS (`s_nop 4` + `lds_addr | 0x80000000`, no `t` modifier).
 // Pair with `ds_read_matrix_trans_format_bf16_gfx938<0>(lds)` (rows 0..15) and `<1024>(lds)` (rows 16..31).
 // Uses M0 + imm offset with zero per-lane VGPR address arithmetic.
 __device__ __forceinline__ void publish_32x32_bf16_matrix_gfx938(
@@ -445,6 +445,7 @@ __device__ __forceinline__ void publish_32x32_bf16_matrix_gfx938(
         0x80000000u;
     const vec4_uint rsrc = make_row_strided_resource_gfx938(src_ptr, row_stride_elems);
     asm volatile(
+        "s_nop 4\n\t"
         "matrix_load_32x32_b16 %0, %1 lds\n"
         :
         : "s"(rsrc), "s"(lds_addr)
