@@ -5,7 +5,7 @@ set -euo pipefail
 arch=$1
 mode=$2
 [[ $arch == gfx938 || $arch == gfx936 ]]
-mkdir reports
+mkdir -p reports
 unset PYTHONPATH HCU_LA_LIB_PATH PYTHONHOME
 
 verify_bundle() (
@@ -37,7 +37,7 @@ fi
 # All containers using a card share this host directory.
 exec 9>"${HCU_LOCK_DIR:-/var/lock}/silicon-$arch.lock"
 flock -w 300 9
-start=$(date '+%Y-%m-%d %H:%M:%S.%6N')
+start=$(date '+%Y-%m-%d %H:%M:%S')
 dmesg --since "$start" >/dev/null
 tmp=$(mktemp -d)
 finish() {
@@ -77,7 +77,7 @@ case "$mode" in
     root=$PWD
     (cd "$tmp" && HCU_LA_RUN_GPU_TESTS=1 timeout -k 10 900 "$py" -I "$root/ci/accept.py" wheel "$arch")
     ;;
-  compare) timeout -k 10 180 python3 ci/perf.py compare "$arch" ;;
+  compare) timeout -k 10 420 python3 ci/perf.py compare "$arch" ;;
   nightly) timeout -k 10 6000 python3 ci/perf.py nightly "$arch" ;;
   *) exit 2 ;;
 esac

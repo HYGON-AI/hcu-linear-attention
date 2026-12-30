@@ -24,12 +24,15 @@ env:
 
 jobs:
   stage0:
-    name: Host and source gates    
-    runs-on: hygon-cpu
+    name: Host and source gates
+    runs-on: hygon-build
+    container:
+      image: ${{ vars.IMAGE }}
     timeout-minutes: 15
     outputs:
       perf: ${{ steps.plan.outputs.perf }}
       tag: ${{ steps.plan.outputs.tag }}
+      dev_date: ${{ steps.plan.outputs.dev_date }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,6 +55,7 @@ jobs:
           MODE: ${{ inputs.mode }}
         run: |
           set -eu
+          echo "dev_date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
           if [[ -n "$BASE" ]]; then
             if [[ "$PERF_LABEL" == true ]]; then
               echo perf=true >> "$GITHUB_OUTPUT"
@@ -77,6 +81,8 @@ jobs:
 
       - name: Formal Gate 1
         run: |
+          bash ci/install_formal.sh
+          export PATH="$HOME/.local/bin:$PATH"
           for arch in gfx938 gfx936; do
             hcu-formal-accept --target . --arch "$arch" --fail-on-hazard \
               --json-out "reports/formal_g1_$arch.json" --md-out "reports/formal_g1_$arch.md"
@@ -93,7 +99,9 @@ jobs:
   stage1:
     name: Build gfx${{ matrix.gfx }}
     needs: stage0
-    runs-on: build-cpu
+    runs-on: build-build
+    container:
+      image: ${{ vars.IMAGE }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -113,13 +121,22 @@ jobs:
       - name: Compile, audit ISA and ABI, package
         env:
           EXPECT_TAG: ${{ needs.stage0.outputs.tag }}
+          DEV_DATE: ${{ needs.stage0.outputs.dev_date }}
         run: bash ci/build.sh ${{ matrix.gfx }}
 
       - name: Formal Gate 2 and checksums
         run: |
+          bash ci/install_formal.sh
+          export PATH="$HOME/.local/bin:$PATH"
           arch=gfx${{ matrix.gfx }}
+          rocm_root="${ROCM_PATH:-${DTK_ROOT:-}}"
+          if [[ -z "$rocm_root" ]]; then
+            if [[ -d /opt/dtk ]]; then rocm_root=/opt/dtk; else rocm_root=/opt/rocm; fi
+          fi
+          llvm_bin="$rocm_root/aillvm/bin"
+          if [[ ! -d "$llvm_bin" ]]; then llvm_bin="$rocm_root/llvm/bin"; fi
           hcu-formal-accept --target bundle/libhcu_linear_attn.so --arch "$arch" --fail-on-hazard \
-            --llvm-bin-dir "${ROCM_PATH:-/opt/rocm}/llvm/bin" \
+            --llvm-bin-dir "$llvm_bin" \
             --json-out "reports/formal_g2_$arch.json" --md-out "reports/formal_g2_$arch.md"
           cd bundle
           sha256sum BUILD_INFO.txt libhcu_linear_attn.so test_* packages/* > SHA256SUMS
@@ -142,7 +159,9 @@ jobs:
   package:
     name: Package wheel
     needs: [stage0, stage1]
-    runs-on: hygon-cpu
+    runs-on: hygon-build
+    container:
+      image: ${{ vars.IMAGE }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -158,6 +177,7 @@ jobs:
       - name: Build multi-arch wheel (gfx938 + gfx936)
         env:
           EXPECT_TAG: ${{ needs.stage0.outputs.tag }}
+          DEV_DATE: ${{ needs.stage0.outputs.dev_date }}
         run: bash ci/package_wheel.sh
 
   stage2:
@@ -172,6 +192,8 @@ jobs:
           - runner: hygon_bw1000_1card
             gfx: 936
     runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ vars.IMAGE }}
     concurrency:
       group: silicon-gfx${{ matrix.gfx }}
       cancel-in-progress: false
@@ -232,6 +254,8 @@ jobs:
           - runner: hygon_bw1000_1card
             gfx: 936
     runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ vars.IMAGE }}
     permissions:
       actions: read
       contents: read
@@ -263,30 +287,50 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const {data} = await github.rest.actions.listWorkflowRuns({
-              ...context.repo, workflow_id: 'operator-ci.yml',
-              branch: 'main', status: 'success', per_page: 20
-            })
-            const run = data.workflow_runs.find(r => r.event === 'push' || r.event === 'workflow_dispatch')
-            if (!run) throw Error('No successful main build. Run Operator CI on main first.')
-            core.setOutput('run', run.id)
-            core.setOutput('sha', run.head_sha)
+            const candidates = []
+            for (let page = 1; page <= 10 && candidates.length < 5; page++) {
+              const {data} = await github.rest.actions.listWorkflowRuns({
+                ...context.repo, workflow_id: 'operator-ci.yml',
+                branch: 'main', status: 'success', per_page: 100, page
+              })
+              if (!data.workflow_runs.length) break
+              for (const r of data.workflow_runs) {
+                if (r.event === 'push' || r.event === 'workflow_dispatch') {
+                  candidates.push(`${r.id}:${r.head_sha}`)
+                  if (candidates.length >= 5) break
+                }
+              }
+            }
+            if (!candidates.length) throw Error('No successful main build. Run Operator CI on main first.')
+            core.setOutput('candidates', candidates.join('\n'))
 
-      - name: Copy staged baseline binaries and wheel
+      - id: base_copy
+        name: Copy staged baseline binaries and wheel
         if: github.event_name == 'pull_request_target'
         env:
-          BASE_RUN_ID: ${{ steps.baseline.outputs.run }}
+          CANDIDATES: ${{ steps.baseline.outputs.candidates }}
         run: |
-          base_dir="$WHEEL_STAGING_ROOT/run-$BASE_RUN_ID"
-          test -d "$base_dir/bundle-gfx${{ matrix.gfx }}"
-          test -d "$base_dir/wheel-bundle"
-          cp -a "$base_dir/bundle-gfx${{ matrix.gfx }}" source/base
-          cp -a "$base_dir/wheel-bundle" source/base-wheel
+          selected_sha=""
+          while IFS=: read -r run_id run_sha; do
+            [[ -n "$run_id" ]] || continue
+            base_dir="$WHEEL_STAGING_ROOT/run-$run_id"
+            if [[ -d "$base_dir/bundle-gfx${{ matrix.gfx }}" && -d "$base_dir/wheel-bundle" ]]; then
+              cp -a "$base_dir/bundle-gfx${{ matrix.gfx }}" source/base
+              cp -a "$base_dir/wheel-bundle" source/base-wheel
+              selected_sha="$run_sha"
+              break
+            fi
+          done <<< "$CANDIDATES"
+          if [[ -z "$selected_sha" ]]; then
+            echo "::error::No staged baseline bundle found under $WHEEL_STAGING_ROOT. Run Operator CI on main first."
+            exit 1
+          fi
+          echo "sha=$selected_sha" >> "$GITHUB_OUTPUT"
 
       - name: Interleaved A/B or full Roofline
         working-directory: source
         env:
-          BASE_SHA: ${{ steps.baseline.outputs.sha }}
+          BASE_SHA: ${{ steps.base_copy.outputs.sha }}
           CANDIDATE_SHA: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
         run: bash ci/silicon.sh gfx${{ matrix.gfx }} ${{ !inputs.mode && 'nightly' || 'compare' }}
         

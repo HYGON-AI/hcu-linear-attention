@@ -17,9 +17,9 @@ for arch in gfx938 gfx936; do
     grep -Fx "git_sha=$sha" BUILD_INFO.txt
     grep -Fx "arch=$arch" BUILD_INFO.txt
   )
-  lib_sha[$arch]=$(awk -F= '$1=="lib_sha256"{print $2}' "$dir/BUILD_INFO.txt")
-  rocm_ver[$arch]=$(awk -F= '$1=="rocm_version"{print $2}' "$dir/BUILD_INFO.txt")
-  clang_ver[$arch]=$(awk -F= '$1=="clang_version"{print $2}' "$dir/BUILD_INFO.txt")
+  lib_sha[$arch]=$(awk '/^lib_sha256=/{sub(/^[^=]*=/,""); print}' "$dir/BUILD_INFO.txt")
+  rocm_ver[$arch]=$(awk '/^rocm_version=/{sub(/^[^=]*=/,""); print}' "$dir/BUILD_INFO.txt")
+  clang_ver[$arch]=$(awk '/^clang_version=/{sub(/^[^=]*=/,""); print}' "$dir/BUILD_INFO.txt")
 done
 
 lib938="$(cd "$src_root/bundle-gfx938" && pwd)/libhcu_linear_attn.so"
@@ -32,15 +32,16 @@ if [[ -n "${EXPECT_TAG:-}" ]]; then
   export HCU_LA_EXPECT_TAG="$EXPECT_TAG"
 else
   base=$(python3 -c 'import setup; print(setup.BASE_VERSION)')
-  export HCU_LA_VERSION="$base.dev$(date -u +%Y%m%d)"
+  export HCU_LA_VERSION="$base.dev${DEV_DATE:-$(date -u +%Y%m%d)}"
   HCU_LA_LOCAL_VERSION+=.g${sha:0:7}
 fi
 version=$(python3 -c 'import setup; print(setup.resolve_package_version())')
+git_ref=${GITHUB_REF_NAME:-$(git rev-parse --abbrev-ref HEAD)}
 
 cat > "$HCU_LA_BUILD_INFO" <<EOF
 version=$version
 git_sha=$sha
-git_ref=$GITHUB_REF_NAME
+git_ref=$git_ref
 arches=gfx938,gfx936
 rocm_version_gfx938=${rocm_ver[gfx938]}
 rocm_version_gfx936=${rocm_ver[gfx936]}

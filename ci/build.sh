@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-set -e
-source /opt/dtk/env.sh
+set -euo pipefail
+if [[ -f /opt/dtk/env.sh ]]; then
+  # shellcheck disable=SC1091
+  source /opt/dtk/env.sh
+fi
 
 [[ $1 == 938 || $1 == 936 ]]
 arch=gfx$1
@@ -29,12 +32,21 @@ if [[ -n "${EXPECT_TAG:-}" ]]; then
   export HCU_LA_EXPECT_TAG="$EXPECT_TAG"
 else
   base=$(python3 -c 'import setup; print(setup.BASE_VERSION)')
-  export HCU_LA_VERSION="$base.dev$(date -u +%Y%m%d)"
+  export HCU_LA_VERSION="$base.dev${DEV_DATE:-$(date -u +%Y%m%d)}"
   HCU_LA_LOCAL_VERSION+=.g${sha:0:7}
 fi
 version=$(python3 -c 'import setup; print(setup.resolve_package_version())')
-rocm_root="${ROCM_PATH:-${DTK_ROOT:-/opt/dtk}}"
-rocm=$(cat "$rocm_root/.info/version" 2>/dev/null || echo unknown)
+rocm_root="${ROCM_PATH:-${DTK_ROOT:-}}"
+if [[ -z "$rocm_root" ]]; then
+  if [[ -d /opt/dtk ]]; then rocm_root=/opt/dtk; else rocm_root=/opt/rocm; fi
+fi
+rocm=unknown
+for ver_file in "$rocm_root/.info/version" "$rocm_root/.info/rocm_version" "$rocm_root/.dtk_version"; do
+  if [[ -f "$ver_file" ]]; then
+    rocm=$(sed -n '1p' "$ver_file" | tr -d '\r')
+    break
+  fi
+done
 clang_bin=""
 for cand in "$rocm_root/aillvm/bin/clang++" "$rocm_root/llvm/bin/clang++" "$(command -v clang++ 2>/dev/null || true)"; do
   if [[ -n "$cand" && -x "$cand" ]]; then
@@ -42,12 +54,13 @@ for cand in "$rocm_root/aillvm/bin/clang++" "$rocm_root/llvm/bin/clang++" "$(com
     break
   fi
 done
-clang=$(if [[ -n "$clang_bin" ]]; then "$clang_bin" --version | sed -n '1p'; else echo unknown; fi)
+clang=$(if [[ -n "$clang_bin" ]]; then "$clang_bin" --version | sed -n '1s/ (.*)$//p'; else echo unknown; fi)
+git_ref=${GITHUB_REF_NAME:-$(git rev-parse --abbrev-ref HEAD)}
 
 cat > "$build_info" <<EOF
 version=$version
 git_sha=$sha
-git_ref=$GITHUB_REF_NAME
+git_ref=$git_ref
 arch=$arch
 rocm_path=$rocm_root
 rocm_version=$rocm

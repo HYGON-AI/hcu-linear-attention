@@ -27,7 +27,9 @@ jobs:
   publish:
     needs: validate
     if: needs.validate.result == 'success' && needs.validate.outputs.tag != ''
-    runs-on: hygon-cpu
+    runs-on: hygon-build
+    container:
+      image: ${{ vars.IMAGE }}
     permissions:
       contents: write
     concurrency:

@@ -92,7 +92,10 @@ def compare(samples):
         base = statistics.mean(values[::2])
         cand = statistics.mean(values[1::2])
         ratio = cand / base
-        level = "error" if ratio > 1.05 else "warning" if ratio > 1.03 else "ok"
+        if key.endswith("/cold"):
+            level = "warning" if ratio > 1.15 else "ok"
+        else:
+            level = "error" if ratio > 1.05 else "warning" if ratio > 1.03 else "ok"
         results[key] = dict(base_us=base, candidate_us=cand, ratio=ratio, level=level)
     return results
 

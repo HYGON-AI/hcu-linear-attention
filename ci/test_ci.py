@@ -37,11 +37,17 @@ class TestCI(unittest.TestCase):
             (wheel / "SHA256SUMS").write_text(
                 f"{hashlib.sha256((wheel / 'BUILD_INFO.txt').read_bytes()).hexdigest()}  BUILD_INFO.txt\n"
             )
-            # Simulate a timeout at the first probe. Never access hardware or host logs.
-            for name, code in (("dmesg", 0), ("timeout", 124)):
-                stub = root / name
-                stub.write_text(f"#!/bin/sh\nexit {code}\n")
-                stub.chmod(0o755)
+            # Simulate a timeout at the first probe while checking util-linux dmesg --since format.
+            dmesg_stub = root / "dmesg"
+            dmesg_stub.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in *.*) echo \"fractional seconds rejected\" >&2; exit 1;; esac\n"
+                "exit 0\n"
+            )
+            dmesg_stub.chmod(0o755)
+            timeout_stub = root / "timeout"
+            timeout_stub.write_text("#!/bin/sh\nexit 124\n")
+            timeout_stub.chmod(0o755)
             env = dict(os.environ, HCU_LOCK_DIR=tmp, TMPDIR=tmp, GITHUB_SHA="fixture",
                        PATH=tmp + os.pathsep + os.environ["PATH"])
             result = subprocess.run(["bash", "ci/silicon.sh", "gfx936", "verify"],
@@ -75,6 +81,9 @@ class TestCI(unittest.TestCase):
         for value, expected in [(103, "ok"), (104, "warning"), (105, "warning"), (106, "error")]:
             samples = [{"case": x} for x in (99, value - 1, 101, value + 1)]
             self.assertEqual(perf.compare(samples)["case"]["level"], expected)
+        for value, expected in [(110, "ok"), (115, "ok"), (116, "warning"), (130, "warning")]:
+            samples = [{"case/cold": x} for x in (100, value, 100, value)]
+            self.assertEqual(perf.compare(samples)["case/cold"]["level"], expected)
         for value in (0, float("nan"), float("inf")):
             with self.assertRaises(ValueError):
                 perf.compare([{"case": value}] * 4)

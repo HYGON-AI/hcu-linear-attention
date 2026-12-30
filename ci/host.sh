@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
-mkdir reports
+mkdir -p reports
 cmake -S . -B build_host -DHCU_LA_HOST_ONLY=ON
 cmake --build build_host -j
 ctest --test-dir build_host --output-on-failure --no-tests=error

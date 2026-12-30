@@ -4,12 +4,12 @@
 
 | Runner 标签 | 任务与依赖 |
 | --- | --- |
-| `hygon-cpu` | Stage 0（Host ABI、VRAM、Gate 1）、`package` 合包及 `release.yml` 发布：Linux x86_64，CMake、C/C++、Python 3.10+、NumPy、PyTorch CPU、pytest、`gh` CLI、预装 `hcu-formal-accept`，挂载共享暂存目录 `/ci_public/hcu-linear-attention/hcu-wheel-staging` |
-| `hygon_bw1100_1card` | Stage 1/2/3（`gfx938`）：仅暴露一张 gfx938，ROCm 7、Clang 22、匹配的 PyTorch HIP、Python 3.10+、venv、pip、setuptools、wheel、unzip、binutils、pytest、NumPy、预装 `hcu-formal-accept`，挂载共享暂存目录 |
+| `hygon-cpu` | Stage 0（Host ABI、VRAM、Gate 1）、`package` 合包及 `release.yml` 发布：Linux x86_64，CMake、C/C++、Python 3.10+、NumPy、PyTorch CPU、pytest、`gh` CLI、可执行 `ci/install_formal.sh` 拉取安装 `hcu-asm-verify`（提供 `hcu-formal-accept`），挂载共享暂存目录 `/ci_public/hcu-linear-attention/hcu-wheel-staging` |
+| `hygon_bw1100_1card` | Stage 1/2/3（`gfx938`）：仅暴露一张 gfx938，ROCm 7、Clang 22、匹配的 PyTorch HIP、Python 3.10+、venv、pip、setuptools、wheel、unzip、binutils、pytest、NumPy、可执行 `ci/install_formal.sh` 拉取安装 `hcu-asm-verify`，挂载共享暂存目录 |
 | `hygon_bw1000_1card` | Stage 1/2/3（`gfx936`）：仅暴露一张 gfx936，软件环境同上 |
 | `ubuntu-latest` | GitHub 托管控制节点，用于 `reset-approval` 和 PR `summary` 汇总评论 |
 
-CPU 节点须提供 `hcu-formal-accept`（独立 Python 3.12 和 Z3 环境），检测到阻断风险时返回非零。工具链根目录由节点设置 `ROCM_PATH`，默认 `/opt/rocm`，应包含 `.info/version` 和 `llvm/bin`。可用 `HCU_LA_BUILD_JOBS` 调整编译并行度，默认 8。
+Gate 1/2 阶段会通过 `ci/install_formal.sh` 拉取 `https://github.com/HYGON-AI/hcu-asm-verify.git` 并安装 `hcu-formal-accept`（依赖 Python 3.10+、NumPy 和 Z3），检测到阻断风险时返回非零。工具链根目录由节点设置 `ROCM_PATH`，默认 `/opt/rocm`，应包含 `.info/version` 和 `llvm/bin`。可用 `HCU_LA_BUILD_JOBS` 调整编译并行度，默认 8。
 
 真卡节点需支持 `flock`、GNU `timeout`、`dmesg --since`。将同一卡的容器挂载到同一宿主机锁目录，默认为 `/var/lock`，可用节点环境变量 `HCU_LOCK_DIR` 指定。锁覆盖探针、测试和日志增量检查。驱动日志读取失败会阻断验收。单独出现 `UMC_RAS` 时告警，通知运维排查后可重跑。伴随算子故障或测试失败时仍会阻断。
 
