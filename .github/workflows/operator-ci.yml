@@ -46,6 +46,8 @@ jobs:
       actions: read
     with:
       mode: ci
+    secrets:
+      FETCH_FINGER: ${{ secrets.FETCH_FINGER }}
 
   summary:
     name: Acceptance report
