@@ -147,15 +147,11 @@ __device__ __forceinline__ std::uint32_t ksdec_pack_bf16x2_rne(float lo, float h
 }
 
 __device__ __forceinline__ float ksdec_exp2f(float x) {
-    float out;
-    asm volatile("v_exp_f32_e32 %0, %1" : "=v"(out) : "v"(x));
-    return out;
+    return __builtin_amdgcn_exp2f(x);
 }
 
 __device__ __forceinline__ float ksdec_log2f(float x) {
-    float out;
-    asm volatile("v_log_f32_e32 %0, %1" : "=v"(out) : "v"(x));
-    return out;
+    return __builtin_amdgcn_logf(x);
 }
 
 __device__ __forceinline__ float ksdec_rsqrt_exact(float x) {

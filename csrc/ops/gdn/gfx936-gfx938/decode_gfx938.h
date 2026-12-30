@@ -256,18 +256,15 @@ __device__ __forceinline__ float dec_rcp_exact(float x) {
     return r * fmaf(-x, r, 2.0F);
 }
 
-// Single-instruction hardware exp2/log2 (avoids LLVM's 8-op subnormal expansion).
+// Single-instruction hardware exp2/log2 via device builtins (avoids 8-op subnormal expansion
+// while preserving GCNHazardRecognizer visibility for VALU -> TRANS 1-wait-state hazards).
 // Safe for SiLU (1 + 2^-126 == 1.0 in FP32), Softplus (arg >= 1.0), and GDN decay exp(g).
 __device__ __forceinline__ float dec_exp2f(float x) {
-    float out;
-    asm volatile("v_exp_f32_e32 %0, %1" : "=v"(out) : "v"(x));
-    return out;
+    return __builtin_amdgcn_exp2f(x);
 }
 
 __device__ __forceinline__ float dec_log2f(float x) {
-    float out;
-    asm volatile("v_log_f32_e32 %0, %1" : "=v"(out) : "v"(x));
-    return out;
+    return __builtin_amdgcn_logf(x);
 }
 
 __device__ __forceinline__ float dec_silu_f32(float x) {
@@ -280,7 +277,9 @@ __device__ __forceinline__ DecF2 dec_silu_f32x2(DecF2 x) {
     constexpr float kNegLog2E = -1.4426950408889634F;
     const DecF2 nx = dec_pk_mul_f32(x, DecF2{kNegLog2E, kNegLog2E});
     const DecF2 e{dec_exp2f(fminf(nx[0], 88.0F)), dec_exp2f(fminf(nx[1], 88.0F))};
-    const DecF2 d = dec_pk_add_f32(e, DecF2{1.0F, 1.0F});
+    // Keep 1.0 + e in transparent LLVM IR (not opaque asm v_pk_add_f32) so GCNHazardRecognizer
+    // sees the VALU write before v_rcp_f32_e32.
+    const DecF2 d{e[0] + 1.0F, e[1] + 1.0F};
     const DecF2 r{__builtin_amdgcn_rcpf(d[0]), __builtin_amdgcn_rcpf(d[1])};
     return dec_pk_mul_f32(x, r);
 }
