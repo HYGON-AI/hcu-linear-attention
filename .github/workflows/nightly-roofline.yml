@@ -18,6 +18,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+    
 env:
   WHEEL_STAGING_ROOT: /ci_public/hcu-linear-attention/hcu-wheel-staging/${{ github.repository_owner }}_${{ github.event.repository.name }}
   WHEEL_STAGING_DIR: /ci_public/hcu-linear-attention/hcu-wheel-staging/${{ github.repository_owner }}_${{ github.event.repository.name }}/run-${{ github.run_id }}
