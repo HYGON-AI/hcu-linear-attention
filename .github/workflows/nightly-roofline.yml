@@ -86,12 +86,19 @@ jobs:
       - name: Host ABI, Python and VRAM
         run: bash ci/host.sh
 
+      - name: Checkout hcu-asm-verify
+        uses: actions/checkout@v4
+        with:
+          repository: HYGON-AI/hcu-asm-verify
+          token: ${{ secrets.FETCH_FINGER }}
+          path: .ci-formal-src
+          persist-credentials: false
+
       - name: Formal Gate 1
-        env:
-          FETCH_FINGER: ${{ secrets.FETCH_FINGER }}
         run: |
-          bash ci/install_formal.sh
-          unset FETCH_FINGER
+          trap 'rm -rf -- .ci-formal-src' EXIT
+          bash ci/install_formal.sh .ci-formal-src
+          rm -rf -- .ci-formal-src
           export PATH="$HOME/.local/bin:$PATH"
           for arch in gfx938 gfx936; do
             hcu-formal-accept --target . --arch "$arch" --fail-on-hazard \
@@ -134,12 +141,19 @@ jobs:
           DEV_DATE: ${{ needs.stage0.outputs.dev_date }}
         run: bash ci/build.sh ${{ matrix.gfx }}
 
+      - name: Checkout hcu-asm-verify
+        uses: actions/checkout@v4
+        with:
+          repository: HYGON-AI/hcu-asm-verify
+          token: ${{ secrets.FETCH_FINGER }}
+          path: .ci-formal-src
+          persist-credentials: false
+
       - name: Formal Gate 2 and checksums
-        env:
-          FETCH_FINGER: ${{ secrets.FETCH_FINGER }}
         run: |
-          bash ci/install_formal.sh
-          unset FETCH_FINGER
+          trap 'rm -rf -- .ci-formal-src' EXIT
+          bash ci/install_formal.sh .ci-formal-src
+          rm -rf -- .ci-formal-src
           export PATH="$HOME/.local/bin:$PATH"
           arch=gfx${{ matrix.gfx }}
           rocm_root="${ROCM_PATH:-${DTK_ROOT:-}}"
