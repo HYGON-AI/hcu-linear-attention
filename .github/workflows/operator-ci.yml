@@ -1,0 +1,90 @@
+name: Operator CI
+
+on:
+  pull_request_target:
+    types: [labeled, synchronize]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reset-approval:
+    name: Reset approval label on new push
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.action == 'synchronize' &&
+      contains(github.event.pull_request.labels.*.name, 'ci-run')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const {owner, repo} = context.repo
+            const issue_number = context.payload.pull_request.number
+            try {
+              await github.rest.issues.removeLabel({owner, repo, issue_number, name: 'ci-run'})
+            } catch (err) {
+              if (err.status !== 404) throw err
+            }
+
+  checks:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.action == 'labeled' &&
+       github.event.label.name == 'ci-run')
+    uses: ./.github/workflows/nightly-roofline.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      mode: ci
+
+  summary:
+    name: Acceptance report
+    needs: checks
+    if: always() && github.event_name == 'pull_request_target' && needs.checks.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      actions: read
+    concurrency: comment-${{ github.event.pull_request.number }}
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const repo = context.repo
+            const pr = context.payload.pull_request
+            const run_id = context.runId
+            const url = `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/${run_id}`
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {...repo, run_id})
+            function status(name, step) {
+              const job = jobs.find(j => j.name.split(' / ').pop() === name)
+              const result = step ? job?.steps?.find(s => s.name === step) : job
+              return result?.conclusion || job?.conclusion || 'skipped'
+            }
+            const host = 'Host and source gates'
+            const table = [
+              ['Gate', 'gfx938', 'gfx936'],
+              ['Host ABI / Python / VRAM', ...[938,936].map(() => status(host, 'Host ABI, Python and VRAM'))],
+              ['Source / Gate 1', ...[938,936].map(() => status(host, 'Formal Gate 1'))],
+              ['ISA / exports 26:0 / Gate 2', ...[938,936].map(g => status('Build gfx'+g))],
+              ['Multi-arch wheel', ...[938,936].map(() => status('Package wheel'))],
+              ['FP64 / installed wheel / driver', ...[938,936].map(g => status('Verify gfx'+g))],
+              ['Interleaved A/B', ...[938,936].map(g => status('Performance gfx'+g))]
+            ]
+            const marker = '<!-- hcu-operator-ci -->'
+            const body = [marker, '### Operator CI · `'+pr.head.sha.slice(0,8)+'`', '',
+              table[0].join(' | '), '--- | --- | ---', ...table.slice(1).map(r => r.join(' | ')),
+              '', '[Logs and artifacts]('+url+'#artifacts)'].join('\n')
+            await core.summary.addRaw(body).write()
+            const issue_number = pr.number
+            const latest = await github.rest.pulls.get({...repo, pull_number: issue_number})
+            if (latest.data.head.sha !== pr.head.sha) return
+            const comments = await github.paginate(github.rest.issues.listComments, {...repo, issue_number})
+            const old = comments.find(c => c.user.login === 'github-actions[bot]' && c.body.startsWith(marker))
+            if (old) await github.rest.issues.updateComment({...repo, comment_id: old.id, body})
+            else await github.rest.issues.createComment({...repo, issue_number, body})

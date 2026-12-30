@@ -328,6 +328,48 @@ class TestUnifiedPythonWrapperContracts(unittest.TestCase):
                 "0.1.0", {"HCU_LA_VERSION": "0.2.0+rocm7", "HCU_LA_LOCAL_VERSION": "gfx938"}
             )
 
+        parsed = mod.parse_prebuilt_libs("gfx938=/tmp/a.so,936=/tmp/b.so")
+        self.assertEqual(set(parsed.keys()), {"gfx938", "gfx936"})
+        with self.assertRaises(ValueError):
+            mod.parse_prebuilt_libs("gfx900=/tmp/bad.so")
+        with self.assertRaises(ValueError):
+            mod.parse_prebuilt_libs("gfx938=/tmp/a.so,938=/tmp/b.so")
+
+    def test_multi_arch_library_discovery(self) -> None:
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from hcu_linear_attn import _c_api
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_root = Path(tmp) / "hcu_linear_attn"
+            lib938 = pkg_root / "lib" / "gfx938" / "libhcu_linear_attn.so"
+            lib936 = pkg_root / "lib" / "gfx936" / "libhcu_linear_attn.so"
+            lib938.parent.mkdir(parents=True)
+            lib936.parent.mkdir(parents=True)
+            lib938.write_bytes(b"938")
+            lib936.write_bytes(b"936")
+            fake_file = pkg_root / "_c_api.py"
+            fake_file.write_text("", encoding="utf-8")
+
+            with patch.object(_c_api, "__file__", str(fake_file)):
+                with patch.dict(os.environ, {"HCU_LA_ARCH": "gfx936"}, clear=False):
+                    os.environ.pop("HCU_LA_LIB_PATH", None)
+                    self.assertEqual(Path(_c_api.discover_library_path()), lib936.resolve())
+                with patch.dict(os.environ, {"HCU_LA_ARCH": "938"}, clear=False):
+                    os.environ.pop("HCU_LA_LIB_PATH", None)
+                    self.assertEqual(Path(_c_api.discover_library_path()), lib938.resolve())
+                with patch.dict(os.environ, {"HCU_LA_ARCH": "gfx900"}, clear=False):
+                    os.environ.pop("HCU_LA_LIB_PATH", None)
+                    with self.assertRaises(FileNotFoundError):
+                        _c_api.discover_library_path()
+                with patch.object(_c_api, "_detect_hcu_arch", return_value=None):
+                    with patch.dict(os.environ, {}, clear=False):
+                        os.environ.pop("HCU_LA_LIB_PATH", None)
+                        os.environ.pop("HCU_LA_ARCH", None)
+                        self.assertEqual(Path(_c_api.discover_library_path()), lib938.resolve())
+
     def test_super_decode_wrapper_contracts(self) -> None:
         try:
             import torch

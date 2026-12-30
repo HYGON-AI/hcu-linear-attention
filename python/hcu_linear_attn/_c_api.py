@@ -440,14 +440,91 @@ class HcuLaError(RuntimeError):
         super().__init__(f"{prefix}{status_name} ({self.status})")
 
 
+_SUPPORTED_ARCHES: Tuple[str, ...] = ("gfx938", "gfx936")
+
+
 def _default_lib_names() -> Tuple[str, ...]:
     if sys.platform == "darwin":
         return ("libhcu_linear_attn.dylib", "libhcu_linear_attn.so")
     return ("libhcu_linear_attn.so",)
 
 
+def _normalize_arch(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    token = raw.strip().lower().split(":", 1)[0]
+    if token in ("938", "936"):
+        return f"gfx{token}"
+    return token or None
+
+
+def _detect_arch_from_kfd() -> Optional[str]:
+    nodes_root = Path("/sys/class/kfd/kfd/topology/nodes")
+    if not nodes_root.is_dir():
+        return None
+    gpu_arches = []
+    for node in sorted(nodes_root.iterdir()):
+        props = node / "properties"
+        if not props.is_file():
+            continue
+        try:
+            text = props.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if line.startswith("gfx_target_version "):
+                try:
+                    val = int(line.split()[1])
+                except (IndexError, ValueError):
+                    break
+                if val > 0:
+                    major = val // 10000
+                    minor = (val // 100) % 100
+                    step = val % 100
+                    gpu_arches.append(f"gfx{major}{minor}{step}")
+                break
+    if not gpu_arches:
+        return None
+    vis = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get("ROCR_VISIBLE_DEVICES") or ""
+    if vis.strip():
+        first = vis.split(",")[0].strip()
+        if first.isdigit():
+            idx = int(first)
+            if 0 <= idx < len(gpu_arches):
+                return gpu_arches[idx]
+    unique = set(gpu_arches)
+    if len(unique) == 1:
+        return gpu_arches[0]
+    return gpu_arches[0]
+
+
+def _detect_hcu_arch(*, allow_torch_import: bool = False) -> Optional[str]:
+    env_arch = _normalize_arch(os.environ.get("HCU_LA_ARCH"))
+    if env_arch:
+        return env_arch
+
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None and allow_torch_import:
+        try:
+            import torch as torch_mod  # type: ignore[no-redef]
+        except Exception:
+            torch_mod = None
+    if torch_mod is not None:
+        try:
+            if getattr(getattr(torch_mod, "version", None), "hip", None) and torch_mod.cuda.is_available():
+                dev = torch_mod.cuda.current_device()
+                gcn = getattr(torch_mod.cuda.get_device_properties(dev), "gcnArchName", "")
+                arch = _normalize_arch(gcn)
+                if arch:
+                    return arch
+        except Exception:
+            pass
+
+    return _detect_arch_from_kfd()
+
+
 def discover_library_path(lib_path: Optional[Union[str, os.PathLike[str]]] = None) -> str:
-    """Locate `libhcu_linear_attn.so` via explicit arg, `HCU_LA_LIB_PATH`, or repo build dirs."""
+    """Locate `libhcu_linear_attn.so` via explicit arg, `HCU_LA_LIB_PATH`, bundled arch dirs, or build dirs."""
     searched = []
 
     if lib_path is not None:
@@ -464,6 +541,31 @@ def discover_library_path(lib_path: Optional[Union[str, os.PathLike[str]]] = Non
         raise FileNotFoundError(f"HCU_LA_LIB_PATH points to a non-existent file: {p}")
 
     pkg_dir = Path(__file__).resolve().parent
+    names = _default_lib_names()
+
+    # Multi-arch wheel layout: `hcu_linear_attn/lib/{gfx938,gfx936}/libhcu_linear_attn.so`
+    arch_libs: Dict[str, Path] = {}
+    for arch in _SUPPORTED_ARCHES:
+        for name in names:
+            cand = pkg_dir / "lib" / arch / name
+            searched.append(str(cand))
+            if cand.is_file():
+                arch_libs[arch] = cand.resolve()
+                break
+    if arch_libs:
+        detected = _detect_hcu_arch(allow_torch_import=len(arch_libs) > 1)
+        if detected:
+            if detected in arch_libs:
+                return str(arch_libs[detected])
+            raise FileNotFoundError(
+                f"Detected HCU architecture '{detected}' is not bundled in this package "
+                f"(bundled: {sorted(arch_libs)}). Set HCU_LA_LIB_PATH to override."
+            )
+        # CPU-only host context: any bundled library shares the identical C11 host validator ABI.
+        for arch in _SUPPORTED_ARCHES:
+            if arch in arch_libs:
+                return str(arch_libs[arch])
+
     repo_root = pkg_dir.parent.parent
     candidate_dirs = [
         pkg_dir,
@@ -476,7 +578,6 @@ def discover_library_path(lib_path: Optional[Union[str, os.PathLike[str]]] = Non
         Path.cwd() / "build",
         Path.cwd() / "build_host",
     ]
-    names = _default_lib_names()
     for d in candidate_dirs:
         for name in names:
             cand = d / name

@@ -136,6 +136,33 @@ def _build_lib_with_cmake(build_dir: Path) -> Path:
     return lib_path
 
 
+_SUPPORTED_ARCHES = ("gfx938", "gfx936")
+
+
+def parse_prebuilt_libs(raw: str) -> dict[str, Path]:
+    """Parse `HCU_LA_PREBUILT_LIBS` entries of the form `gfx938=/path/a.so,gfx936=/path/b.so`."""
+    mapping: dict[str, Path] = {}
+    for item in raw.split(","):
+        entry = item.strip()
+        if not entry:
+            continue
+        if "=" not in entry:
+            raise ValueError(f"Invalid HCU_LA_PREBUILT_LIBS entry (expected arch=path): '{entry}'")
+        arch_raw, path_raw = entry.split("=", 1)
+        arch = arch_raw.strip().lower()
+        if arch in ("938", "936"):
+            arch = f"gfx{arch}"
+        if arch not in _SUPPORTED_ARCHES:
+            raise ValueError(f"Unsupported architecture '{arch_raw}' in HCU_LA_PREBUILT_LIBS (expected {_SUPPORTED_ARCHES})")
+        if arch in mapping:
+            raise ValueError(f"Duplicate architecture '{arch}' in HCU_LA_PREBUILT_LIBS")
+        path = Path(path_raw.strip()).expanduser().resolve()
+        mapping[arch] = path
+    if not mapping:
+        raise ValueError("HCU_LA_PREBUILT_LIBS is set but contains no entries")
+    return mapping
+
+
 class BuildPyWithLib(_build_py):
     def run(self) -> None:
         super().run()
@@ -147,8 +174,19 @@ class BuildPyWithLib(_build_py):
 
         shutil.copy2(ROOT / "include" / "hcu_la_c_api.h", inc_dir / "hcu_la_c_api.h")
 
+        prebuilt_multi = os.environ.get("HCU_LA_PREBUILT_LIBS", "").strip()
         prebuilt = os.environ.get("HCU_LA_PREBUILT_LIB", "").strip()
-        if prebuilt:
+        if prebuilt_multi and prebuilt:
+            raise ValueError("Set either HCU_LA_PREBUILT_LIBS or HCU_LA_PREBUILT_LIB, not both")
+
+        if prebuilt_multi:
+            for arch, src_lib in parse_prebuilt_libs(prebuilt_multi).items():
+                if not src_lib.is_file():
+                    raise FileNotFoundError(f"Prebuilt library for {arch} not found: {src_lib}")
+                arch_dir = lib_dir / arch
+                arch_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_lib, arch_dir / "libhcu_linear_attn.so")
+        elif prebuilt:
             src_lib = Path(prebuilt).expanduser().resolve()
             if not src_lib.is_file():
                 raise FileNotFoundError(f"Prebuilt library not found: {src_lib}")
