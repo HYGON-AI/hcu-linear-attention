@@ -116,7 +116,7 @@ jobs:
   stage1:
     name: Build gfx${{ matrix.gfx }}
     needs: stage0
-    runs-on: build-build
+    runs-on: hygon-build
     container:
       image: ${{ vars.IMAGE }}
     timeout-minutes: 60
