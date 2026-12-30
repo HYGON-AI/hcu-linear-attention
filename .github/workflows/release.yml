@@ -27,6 +27,8 @@ jobs:
     uses: ./.github/workflows/nightly-roofline.yml
     with:
       mode: release
+    secrets:
+      FETCH_FINGER: ${{ secrets.FETCH_FINGER }}
 
   publish:
     needs: validate
