@@ -133,6 +133,9 @@ def _parse_vgpr_set(tok: str) -> set[int]:
 LGKM_OP_RE = re.compile(r"^\s*(?:ds_(?:read|write|swizzle|bpermute|permute|consume|append)|s_load)\S*")
 WAIT_RE = re.compile(r"\bs_waitcnt\b(.*)$")
 LGKMCNT_RE = re.compile(r"\blgkmcnt\((\d+)\)")
+VMCNT_RE = re.compile(r"\bvmcnt\((\d+)\)")
+VMEM_LOAD_RE = re.compile(r"^(?:global|buffer|flat)_load_\S*")
+VMEM_STORE_RE = re.compile(r"^(?:global|buffer|flat)_store_\S*")
 BRANCH_RE = re.compile(r"^\s*(?:s_c?branch\S*|s_setpc\S*|s_swappc\S*|s_barrier|s_endpgm)\b")
 TARGET_RE = re.compile(r'\.amdgcn_target\s+"[^"]*--(gfx\d+)(?:[:][^"]*)?"')
 
@@ -383,6 +386,7 @@ def parse_asm_kernels(asm_text: str, arch: str = "gfx938") -> dict[str, dict]:
             "mmac_divergent_hits": [],
             "valu_trans_hits": [],
             "mload_nop_hits": [],
+            "vmem_raw_hits": [],
             "atomic_hits": [],
             "v_writelane_b32": 0,
             "v_readlane_b32": 0,
@@ -414,6 +418,7 @@ def parse_asm_kernels(asm_text: str, arch: str = "gfx938") -> dict[str, dict]:
         prev_code = ""
         rfl_regs: dict[str, int] = {}
         pending_sext: dict[str, tuple[int, str, int]] = {}
+        vmem_fifo: list[tuple[str, set[int]]] = []
 
         for rel_lineno, raw in enumerate(body.splitlines(), 1):
             code = raw.split("//", 1)[0].split(";", 1)[0].strip()
@@ -426,6 +431,7 @@ def parse_asm_kernels(asm_text: str, arch: str = "gfx938") -> dict[str, dict]:
                 prev_code = ""
                 rfl_regs.clear()
                 pending_sext.clear()
+                vmem_fifo.clear()
                 continue
             if code.startswith("."):
                 continue
@@ -537,12 +543,20 @@ def parse_asm_kernels(asm_text: str, arch: str = "gfx938") -> dict[str, dict]:
                 prev_code = ""
                 rfl_regs.clear()
                 pending_sext.clear()
+                vmem_fifo.clear()
                 continue
 
             prev_code = code
 
             m_w = WAIT_RE.search(code)
             if m_w:
+                m_v = VMCNT_RE.search(m_w.group(1))
+                if m_v:
+                    vk = int(m_v.group(1))
+                    if vk == 0:
+                        vmem_fifo.clear()
+                    elif len(vmem_fifo) > vk:
+                        vmem_fifo = vmem_fifo[-vk:]
                 m_l = LGKMCNT_RE.search(m_w.group(1))
                 if m_l:
                     k = int(m_l.group(1))
@@ -555,6 +569,57 @@ def parse_asm_kernels(asm_text: str, arch: str = "gfx938") -> dict[str, dict]:
                     else:
                         queued_lgkm = min(queued_lgkm, k)
                 continue
+
+            # FIFO-tracked same-BB async VMEM load -> unwaited VGPR read hazard check
+            # (catches LLVM PHI-copy v_mov or tied-waitcnt v_mov inserted before s_waitcnt vmcnt(k)).
+            cur_parts_v = [t for t in re.split(r"[,\s]+", code) if t]
+            if cur_parts_v:
+                op_v = cur_parts_v[0]
+                if VMEM_LOAD_RE.match(op_v):
+                    reads_v: set[int] = set()
+                    for tok in cur_parts_v[2:]:
+                        reads_v |= _parse_vgpr_set(tok)
+                    if vmem_fifo and reads_v:
+                        for pcode, pdsts in vmem_fifo:
+                            if reads_v & pdsts:
+                                if len(info["vmem_raw_hits"]) < 8:
+                                    info["vmem_raw_hits"].append(f"{pcode} -> {code}")
+                                break
+                    dsts_v = _parse_vgpr_set(cur_parts_v[1]) if len(cur_parts_v) > 1 else set()
+                    vmem_fifo.append((code, dsts_v))
+                elif VMEM_STORE_RE.match(op_v):
+                    reads_v = set()
+                    for tok in cur_parts_v[1:]:
+                        reads_v |= _parse_vgpr_set(tok)
+                    if vmem_fifo and reads_v:
+                        for pcode, pdsts in vmem_fifo:
+                            if reads_v & pdsts:
+                                if len(info["vmem_raw_hits"]) < 8:
+                                    info["vmem_raw_hits"].append(f"{pcode} -> {code}")
+                                break
+                    vmem_fifo.append((code, set()))
+                elif vmem_fifo:
+                    if op_v.startswith("ds_write"):
+                        dst_toks_v: list[str] = []
+                        src_toks_v = cur_parts_v[1:]
+                    else:
+                        dst_toks_v = cur_parts_v[1:2]
+                        src_toks_v = cur_parts_v[2:]
+                    reads_v = set()
+                    for tok in src_toks_v:
+                        reads_v |= _parse_vgpr_set(tok)
+                    if reads_v:
+                        for pcode, pdsts in vmem_fifo:
+                            if reads_v & pdsts:
+                                if len(info["vmem_raw_hits"]) < 8:
+                                    info["vmem_raw_hits"].append(f"{pcode} -> {code}")
+                                break
+                    if dst_toks_v:
+                        over_v: set[int] = set()
+                        for tok in dst_toks_v:
+                            over_v |= _parse_vgpr_set(tok)
+                        if over_v:
+                            vmem_fifo = [(pc, pd - over_v) for pc, pd in vmem_fifo]
 
             if LGKM_OP_RE.match(code):
                 queued_lgkm += 1
@@ -680,6 +745,11 @@ def audit_build_dir(
                 failures.append(
                     f"[ISA-HAZARD-MLOAD-NOP] {name}: matrix_load_32x32_* missing preceding `s_nop 4` "
                     f"{info['mload_nop_hits'][:2]}"
+                )
+            if info["vmem_raw_hits"]:
+                failures.append(
+                    f"[ISA-HAZARD-VMEM-RAW] {name}: same-BB unwaited VMEM load -> VGPR read RAW hazard "
+                    f"(eliminate pre-wait PHI v_mov / tied-waitcnt operands) {info['vmem_raw_hits'][:2]}"
                 )
             if info["atomic_hits"] and (
                 asm_path.name.startswith(("kda_", "mamba2_", "gdp_", "gdn2_"))
@@ -939,6 +1009,28 @@ class _SelfTest(unittest.TestCase):
         pt = parse_asm_kernels(ok_trans, arch="gfx938")["ok_trans_kernel"]
         self.assertEqual(pt["valu_trans_hits"], [])
         self.assertEqual(pt["mload_nop_hits"], [])
+
+        bad_vmem_raw = self._make_asm(
+            "gfx938",
+            "bad_vmem_raw_kernel",
+            "\tglobal_load_dwordx4 v[29:32], v90, s[0:1] offset:256 slc\n"
+            "\tv_mov_b32_e32 v94, v29\n",
+        )
+        pvr = parse_asm_kernels(bad_vmem_raw, arch="gfx938")["bad_vmem_raw_kernel"]
+        self.assertEqual(len(pvr["vmem_raw_hits"]), 1)
+
+        ok_vmem_raw = self._make_asm(
+            "gfx938",
+            "ok_vmem_raw_kernel",
+            "\tglobal_load_dwordx4 v[29:32], v90, s[0:1] offset:0 slc\n"
+            "\tglobal_load_dwordx4 v[33:36], v90, s[0:1] offset:256 slc\n"
+            "\ts_waitcnt vmcnt(1)\n"
+            "\tv_mov_b32_e32 v94, v29\n"
+            "\ts_waitcnt vmcnt(0)\n"
+            "\tv_mov_b32_e32 v95, v33\n",
+        )
+        pvr_ok = parse_asm_kernels(ok_vmem_raw, arch="gfx938")["ok_vmem_raw_kernel"]
+        self.assertEqual(pvr_ok["vmem_raw_hits"], [])
 
         # ROCm 7 CoV6 YAML regression test: nested `.args:` list items precede `.vgpr_count:`
         cov6_asm = (

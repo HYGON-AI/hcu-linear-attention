@@ -5,6 +5,7 @@
 
 import importlib.util
 from pathlib import Path
+import re
 import struct
 import sys
 import unittest
@@ -141,6 +142,28 @@ class HcuGfx938HostContractsTest(unittest.TestCase):
                 txt = p.read_text(encoding="utf-8", errors="replace")
                 self.assertNotIn("0xAAABu", txt, f"32-bit 0xAAABu overflow hazard in {p}")
                 self.assertNotIn("0xaaabu", txt.lower(), f"32-bit 0xaaabu overflow hazard in {p}")
+
+    def test_no_tied_operands_on_waitcnt_inline_asm(self) -> None:
+        asm_re = re.compile(r"asm\s+volatile\s*\((.*?)\)\s*;", re.S)
+        tied_re = re.compile(r'"\s*\+[vs]"')
+        offenders: list[str] = []
+        for p in sorted((REPO_ROOT / "csrc").rglob("*")):
+            if p.suffix not in {".h", ".hpp", ".cuh", ".cpp", ".cu"}:
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            for m in asm_re.finditer(txt):
+                blk = m.group(1)
+                if "s_waitcnt" in blk and tied_re.search(blk):
+                    lineno = txt.count("\n", 0, m.start()) + 1
+                    offenders.append(f"{p.relative_to(REPO_ROOT)}:{lineno}")
+        self.assertEqual(
+            offenders,
+            [],
+            "Standalone s_waitcnt inline asm must not carry tied \"+v\"/\"+s\" operands "
+            "(LLVM RA can emit v_mov before s_waitcnt); emit s_waitcnt with zero operands, "
+            "__builtin_amdgcn_sched_barrier(0), then an empty asm(\"\" : \"+v\"(...)). "
+            f"Offenders: {offenders}",
+        )
 
     def test_gfx936_gfx938_reserved_ops_layout(self) -> None:
         self.assertTrue(

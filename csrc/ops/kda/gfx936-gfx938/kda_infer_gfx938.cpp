@@ -214,6 +214,25 @@ __device__ __forceinline__ void inf_zero_f4_slice_cold(InfF4* h) {
     (void)z;
 }
 
+template <int StartR, int CountR>
+__device__ __forceinline__ void inf_undef_u4_slice(InfU4Aligned4* u) {
+#pragma unroll
+    for (int i = 0; i < CountR; ++i) {
+        asm volatile("" : "=v"(u[StartR + i]));
+    }
+}
+
+template <int StartR, int CountR>
+__device__ __forceinline__ void inf_zero_u4_slice_cold(InfU4Aligned4* u) {
+#pragma unroll
+    for (int i = 0; i < CountR; ++i) {
+        asm volatile("v_mov_b32 %0, 0" : "=v"(u[StartR + i][0]));
+        asm volatile("v_mov_b32 %0, 0" : "=v"(u[StartR + i][1]));
+        asm volatile("v_mov_b32 %0, 0" : "=v"(u[StartR + i][2]));
+        asm volatile("v_mov_b32 %0, 0" : "=v"(u[StartR + i][3]));
+    }
+}
+
 // Uniform read-only SQC (Scalar L1 Cache, address_space(4)) helpers (0 TCP/vL1D pollution!).
 using InfSqcU32 = const __attribute__((address_space(4))) std::uint32_t;
 using InfSqcI32 = const __attribute__((address_space(4))) std::int32_t;
@@ -601,7 +620,9 @@ __device__ __forceinline__ bool inf_kf4_start_load_s(
                     : "v"(voff), "s"(sb) : "memory");
             }
         }
-        asm volatile("s_waitcnt vmcnt(0)"
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile(""
                      : "+v"(u[0]), "+v"(u[1]), "+v"(u[2]), "+v"(u[3]),
                        "+v"(u[4]), "+v"(u[5]), "+v"(u[6]), "+v"(u[7])
                      :: "memory");
@@ -642,7 +663,9 @@ __device__ __forceinline__ bool inf_kf4_start_load_s(
 }
 
 __device__ __forceinline__ void inf_wait_h8_f4(InfF4 (&h)[8]) {
-    asm volatile("s_waitcnt vmcnt(0)"
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile(""
                  : "+v"(h[0]), "+v"(h[1]), "+v"(h[2]), "+v"(h[3]),
                    "+v"(h[4]), "+v"(h[5]), "+v"(h[6]), "+v"(h[7])
                  :: "memory");
@@ -735,7 +758,9 @@ __device__ __forceinline__ void inf_kf8_bf16_start_load_s(
 }
 
 __device__ __forceinline__ void inf_wait_u8_u4(InfU4Aligned4 (&u)[8]) {
-    asm volatile("s_waitcnt vmcnt(0)"
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile(""
                  : "+v"(u[0]), "+v"(u[1]), "+v"(u[2]), "+v"(u[3]),
                    "+v"(u[4]), "+v"(u[5]), "+v"(u[6]), "+v"(u[7])
                  :: "memory");
@@ -1048,7 +1073,9 @@ __device__ __forceinline__ void inf_kf4_step_compute(
     InfF2 old_hi = inf_pk_add_f32(old_hi0, old_hi1);
     inf_k16_sum_f4(old_lo, old_hi, lane);
 
-    asm volatile("s_waitcnt vmcnt(0)" : "+v"(vw) :: "memory");
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("" : "+v"(vw) :: "memory");
     const InfF2 v_lo = inf_decode_bf16x2(vw[0]);
     const InfF2 v_hi = inf_decode_bf16x2(vw[1]);
     const InfF2 delta_lo{beta * (v_lo[0] - old_lo[0]), beta * (v_lo[1] - old_lo[1])};
@@ -1154,7 +1181,6 @@ __device__ __forceinline__ void inf_vf_load_step_raw(
 #pragma clang fp contract(off)
     const std::uint32_t voff_bf16 = static_cast<std::uint32_t>(lane16) << 4;  // 16 B/lane
     const std::uint32_t voff_fp32 = static_cast<std::uint32_t>(lane16) << 5;  // 32 B/lane
-    const std::uint32_t vzero = 0u;
 
     InfU4Aligned4 qw{0u, 0u, 0u, 0u}, kw{0u, 0u, 0u, 0u};
     asm volatile("global_load_dwordx4 %0, %1, %2 offset:0"
@@ -1162,9 +1188,14 @@ __device__ __forceinline__ void inf_vf_load_step_raw(
     asm volatile("global_load_dwordx4 %0, %1, %2 offset:0"
                  : "=&v"(kw) : "v"(voff_bf16), "s"(k_row_s) : "memory");
 
-    InfU4Aligned4 gw_bf16{0u, 0u, 0u, 0u};
-    InfF4 g0{0.0f, 0.0f, 0.0f, 0.0f}, g1{0.0f, 0.0f, 0.0f, 0.0f};
+    InfU4Aligned4 gw_bf16{};
+    InfF4 g0{}, g1{};
     const bool g_is_bf16 = FuseGate && ((uflags & kInfRawGateBf16) != 0u);
+    if constexpr (FuseGate) {
+        asm volatile("" : "=v"(gw_bf16), "=v"(g0), "=v"(g1));
+    } else {
+        asm volatile("" : "=v"(g0), "=v"(g1));
+    }
     if (g_is_bf16) {
         asm volatile("global_load_dwordx4 %0, %1, %2 offset:0"
                      : "=&v"(gw_bf16) : "v"(voff_bf16), "s"(g_row_s) : "memory");
@@ -1177,23 +1208,24 @@ __device__ __forceinline__ void inf_vf_load_step_raw(
 
     std::uint32_t beta_bits = 0u;
     if ((uflags & kInfBetaFp32) != 0u) {
-        asm volatile("global_load_dword %0, %1, %2 offset:0"
-                     : "=&v"(beta_bits) : "v"(vzero), "s"(b_s) : "memory");
+        beta_bits = *inf_sqc_ptr<InfSqcU32*>(b_s, 0LL);
     } else {
-        asm volatile("global_load_ushort %0, %1, %2 offset:0"
-                     : "=&v"(beta_bits) : "v"(vzero), "s"(b_s) : "memory");
+        beta_bits = inf_sqc_load_u16(b_s, 0LL);
     }
 
-    asm volatile("s_waitcnt vmcnt(0)"
-                 : "+v"(qw), "+v"(kw), "+v"(gw_bf16), "+v"(g0), "+v"(g1), "+v"(beta_bits)
-                 :: "memory");
+    // Emit s_waitcnt vmcnt(0) BEFORE any tied "+v" anchors so LLVM cannot insert v_mov before the wait!
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("" : "+v"(qw), "+v"(kw) :: "memory");
     raw.qw = qw;
     raw.kw = kw;
     raw.beta_bits = beta_bits;
     if (g_is_bf16) {
+        asm volatile("" : "+v"(gw_bf16) :: "memory");
 #pragma unroll
         for (int m = 0; m < 4; ++m) raw.g_v[m] = inf_decode_bf16x2(gw_bf16[m]);
     } else {
+        asm volatile("" : "+v"(g0), "+v"(g1) :: "memory");
         raw.g_v[0] = InfF2{g0[0], g0[1]};
         raw.g_v[1] = InfF2{g0[2], g0[3]};
         raw.g_v[2] = InfF2{g1[0], g1[1]};
@@ -1392,12 +1424,14 @@ __device__ __forceinline__ void inf_vf_bf16_start_load_s(
 
 template <int kQuads>
 __device__ __forceinline__ void inf_vf_bf16_wait(InfU4Aligned4 (&h_raw)[kQuads]) {
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
     if constexpr (kQuads == 1) {
-        asm volatile("s_waitcnt vmcnt(0)" : "+v"(h_raw[0]) :: "memory");
+        asm volatile("" : "+v"(h_raw[0]) :: "memory");
     } else if constexpr (kQuads == 2) {
-        asm volatile("s_waitcnt vmcnt(0)" : "+v"(h_raw[0]), "+v"(h_raw[1]) :: "memory");
+        asm volatile("" : "+v"(h_raw[0]), "+v"(h_raw[1]) :: "memory");
     } else if constexpr (kQuads == 4) {
-        asm volatile("s_waitcnt vmcnt(0)"
+        asm volatile(""
                      : "+v"(h_raw[0]), "+v"(h_raw[1]), "+v"(h_raw[2]), "+v"(h_raw[3]) :: "memory");
     }
 }
@@ -1650,7 +1684,9 @@ __device__ __forceinline__ void inf_vf2_step_compute(
     float pk[2] = {acc0[0] + acc0[1], acc1[0] + acc1[1]};
     inf_sum16_dpp_batch<2>(pk);
 
-    asm volatile("s_waitcnt vmcnt(0)" : "+v"(vb0), "+v"(vb1) :: "memory");
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("" : "+v"(vb0), "+v"(vb1) :: "memory");
     const float v0 = __uint_as_float(vb0 << 16);
     const float v1 = __uint_as_float(vb1 << 16);
 
@@ -2796,13 +2832,12 @@ void kda_decode_kfirst_bf16_kernel(KdaInferArgs args) {
     inf_kf_load_step_raw<FuseGate>(q_row_s, k_row_s, g_row_s, b_s, lane, uflags, step_raw);
 
     // Issue 8 x 128-bit dwordx4 BF16 H loads (64 B/K-row/wave, 256 B/K-row/WG) overlapped with prep!
+    // Pre-anchor VReg_128 storage and defer cold zero-fill past wait so LLVM cannot emit pre-wait v_mov PHI copies.
     InfU4Aligned4 u[8];
-    if (has_init) {
+    inf_undef_u4_slice<0, 8>(u);
+    if (__builtin_expect(has_init, 1)) {
         const void* const state_in_head_s = inf_sptr_const(args.state_in_ptr, read_head_off << 1);
         inf_kf8_bf16_start_load_s<false, true>(state_in_head_s, voff_state_elem, u);
-    } else {
-#pragma unroll
-        for (int r = 0; r < 8; ++r) u[r] = InfU4Aligned4{0u, 0u, 0u, 0u};
     }
 
     float q_k[8], k_k[8], a_k[8];
@@ -2813,8 +2848,11 @@ void kda_decode_kfirst_bf16_kernel(KdaInferArgs args) {
     inf_kf_finish_step_inputs<FuseGate>(
         step_raw, neg_exp_a, dt2, klane, uflags_step, step_sc, q_k, k_k, a_k, beta);
 
-    if (has_init) {
+    if (__builtin_expect(has_init, 1)) {
         inf_wait_u8_u4(u);
+    } else {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) u[r] = InfU4Aligned4{0u, 0u, 0u, 0u};
     }
 
     // Issue V load (128-bit dwordx4 = 8 BF16s) overlapped with Pass-1 FMAs!
@@ -2841,7 +2879,9 @@ void kda_decode_kfirst_bf16_kernel(KdaInferArgs args) {
     inf_k16_sum_f4(old0, old1, lane);
     inf_k16_sum_f4(old2, old3, lane);
 
-    asm volatile("s_waitcnt vmcnt(0)" : "+v"(vw) :: "memory");
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("" : "+v"(vw) :: "memory");
     const InfF2 v0 = inf_decode_bf16x2(vw[0]);
     const InfF2 v1 = inf_decode_bf16x2(vw[1]);
     const InfF2 v2 = inf_decode_bf16x2(vw[2]);
@@ -2997,12 +3037,11 @@ void kda_decode_vfirst_bf16_kernel(KdaInferArgs args) {
         : nullptr;
 
     // Issue pass-0 state loads FIRST so HBM RTT overlaps L2Norm + softplus + exp2f!
+    // Pre-anchor VReg_128 storage and defer cold zero-fill past wait so LLVM cannot emit pre-wait v_mov PHI copies.
     InfU4Aligned4 h_raw[kPassQuads];
-    if (has_init) {
+    inf_undef_u4_slice<0, kPassQuads>(h_raw);
+    if (__builtin_expect(has_init, 1)) {
         inf_vf_bf16_start_load_s<kPassQuads, true>(st_row_s, voff_bf16, h_raw);
-    } else {
-#pragma unroll
-        for (int q = 0; q < kPassQuads; ++q) h_raw[q] = InfU4Aligned4{0u, 0u, 0u, 0u};
     }
 
     InfF2 q_v[4], k_v[4], a_v[4];
@@ -3012,26 +3051,29 @@ void kda_decode_vfirst_bf16_kernel(KdaInferArgs args) {
     const KdaStepScalars step_sc = inf_make_step_scalars_s(args);
     inf_vf_finish_step_inputs<FuseGate>(step_raw, neg_exp_a, dt_v, uflags_step, step_sc, q_v, k_v, a_v, beta);
 
-    if (has_init) {
+    if (__builtin_expect(has_init, 1)) {
         inf_vf_bf16_wait<kPassQuads>(h_raw);
+    } else {
+        inf_zero_u4_slice_cold<0, kPassQuads>(h_raw);
     }
 
     if constexpr (kQuadsPerWave == 8) {
         float pq0[4];
         inf_vf_bf16_compute_store<4>(h_raw, vp, dst_row_s, voff_bf16, q_v, k_v, a_v, beta, pq0);
 
-        if (has_init) {
+        inf_undef_u4_slice<0, 4>(h_raw);
+        if (__builtin_expect(has_init, 1)) {
             const void* const st_row1_s = inf_sptr_const(st_row_s, 4096LL);
             inf_vf_bf16_start_load_s<4, true>(st_row1_s, voff_bf16, h_raw);
-        } else {
-#pragma unroll
-            for (int q = 0; q < 4; ++q) h_raw[q] = InfU4Aligned4{0u, 0u, 0u, 0u};
         }
         inf_vf_reduce_store_o<4>(pq0, o_row_s, lane);
         // inf_load_v_pairs_s<8> executes s_waitcnt vmcnt(0), draining both vp1 and Pass-1 H loads.
         inf_load_v_pairs_s<8>(static_cast<const char*>(inf_sptr_const(v_row_s, 32LL)), vp);
-        if (has_init) {
+        if (__builtin_expect(has_init, 1)) {
+            __builtin_amdgcn_sched_barrier(0);
             asm volatile("" : "+v"(h_raw[0]), "+v"(h_raw[1]), "+v"(h_raw[2]), "+v"(h_raw[3]) :: "memory");
+        } else {
+            inf_zero_u4_slice_cold<0, 4>(h_raw);
         }
 
         void* const dst_row1_s = (dst_row_s != nullptr) ? inf_sptr_mut(dst_row_s, 4096LL) : nullptr;
@@ -3557,45 +3599,43 @@ void kda_verify_kfirst_bf16_kernel(KdaInferArgs args) {
             inf_kf_load_step_raw<FuseGate>(q_cur, k_cur, g_cur, b_cur, lane, uflags_step, step_raw);
         }
 
-        // Reuse h_lo[8] VGPRs directly for raw BF16 dwordx4 loads (saves 32 VGPRs -> higher occ!).
-        bool pending_u = false;
+        // Unified BF16 state load (initial state or EAGLE parent branch): drain vmcnt(0) inside
+        // the loading block before any SSA PHI copy at block exit, while keeping BF16 unpack after
+        // inf_kf_finish_step_inputs (matching baseline 20w/CU VGPR peak).
+        const void* load_src_s = nullptr;
+        bool zero_h = false;
         if (parent_id != cur_state_token) {
             if (parent_id < 0) {
                 if (state_in_head_s != nullptr) {
-                    const std::uint32_t voff = voff_state_elem << 1;
-                    const char* sb = static_cast<const char*>(state_in_head_s);
-#pragma unroll
-                    for (int p = 0; p < 4; ++p) {
-                        if (p > 0) sb = static_cast<const char*>(inf_sptr_const(sb, 8192LL));
-                        asm volatile(
-                            "global_load_dwordx4 %0, %2, %3 offset:0\n\t"
-                            "global_load_dwordx4 %1, %2, %3 offset:256"
-                            : "=&v"(h_lo[2 * p]), "=&v"(h_lo[2 * p + 1])
-                            : "v"(voff), "s"(sb) : "memory");
-                    }
-                    pending_u = true;
+                    load_src_s = state_in_head_s;
                 } else {
-#pragma unroll
-                    for (int r = 0; r < 8; ++r) {
-                        h_lo[r] = InfF4{0.0f, 0.0f, 0.0f, 0.0f};
-                        h_hi[r] = InfF4{0.0f, 0.0f, 0.0f, 0.0f};
-                    }
+                    zero_h = true;
                 }
             } else if (inter_base != nullptr && parent_id < step) {
-                const void* const p_src_s = inf_sptr_const(
+                load_src_s = inf_sptr_const(
                     inter_base, static_cast<std::int64_t>(parent_id) * static_cast<std::int64_t>(inter_step_b));
-                const std::uint32_t voff = voff_state_elem << 1;
-                const char* sb = static_cast<const char*>(p_src_s);
+            }
+        }
+        bool pending_u = false;
+        if (load_src_s != nullptr) {
+            const std::uint32_t voff = voff_state_elem << 1;
+            const char* sb = static_cast<const char*>(load_src_s);
 #pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    if (p > 0) sb = static_cast<const char*>(inf_sptr_const(sb, 8192LL));
-                    asm volatile(
-                        "global_load_dwordx4 %0, %2, %3 offset:0 glc\n\t"
-                        "global_load_dwordx4 %1, %2, %3 offset:256 glc"
-                        : "=&v"(h_lo[2 * p]), "=&v"(h_lo[2 * p + 1])
-                        : "v"(voff), "s"(sb) : "memory");
-                }
-                pending_u = true;
+            for (int p = 0; p < 4; ++p) {
+                if (p > 0) sb = static_cast<const char*>(inf_sptr_const(sb, 8192LL));
+                asm volatile(
+                    "global_load_dwordx4 %0, %2, %3 offset:0 glc\n\t"
+                    "global_load_dwordx4 %1, %2, %3 offset:256 glc"
+                    : "=&v"(h_lo[2 * p]), "=&v"(h_lo[2 * p + 1])
+                    : "v"(voff), "s"(sb) : "memory");
+            }
+            inf_wait_h8_f4(h_lo);
+            pending_u = true;
+        } else if (__builtin_expect(zero_h, 0)) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                h_lo[r] = InfF4{0.0f, 0.0f, 0.0f, 0.0f};
+                h_hi[r] = InfF4{0.0f, 0.0f, 0.0f, 0.0f};
             }
         }
 
@@ -3605,7 +3645,6 @@ void kda_verify_kfirst_bf16_kernel(KdaInferArgs args) {
             step_raw, neg_exp_a, dt2, klane, uflags_step, step_sc, q_k, k_k, a_k, beta);
 
         if (pending_u) {
-            inf_wait_h8_f4(h_lo);
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const std::uint32_t w0 = __float_as_uint(h_lo[r][0]);
@@ -3645,7 +3684,9 @@ void kda_verify_kfirst_bf16_kernel(KdaInferArgs args) {
         inf_k16_sum_f4(old0, old1, lane);
         inf_k16_sum_f4(old2, old3, lane);
 
-        asm volatile("s_waitcnt vmcnt(0)" : "+v"(vw) :: "memory");
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("" : "+v"(vw) :: "memory");
         const InfF2 v0 = inf_decode_bf16x2(vw[0]);
         const InfF2 v1 = inf_decode_bf16x2(vw[1]);
         const InfF2 v2 = inf_decode_bf16x2(vw[2]);
