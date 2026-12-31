@@ -788,7 +788,9 @@ __device__ __forceinline__ void dec_qw_compute_all_f32(
         dec_qw_store_o_2quads<0>(pq0, o_row_s, lane);
         dec_qw_store_o_2quads<16>(pq1, o_row_s, lane);
 
-        asm volatile("s_waitcnt vmcnt(0)"
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile(""
                      : "+v"(h_reg[0].h0), "+v"(h_reg[0].h1), "+v"(h_reg[1].h0), "+v"(h_reg[1].h1),
                        "+v"(h_reg[2].h0), "+v"(h_reg[2].h1), "+v"(h_reg[3].h0), "+v"(h_reg[3].h1)
                      :: "memory");
@@ -910,7 +912,9 @@ void fwd_decode_vfirst_kernel(
     __builtin_amdgcn_sched_barrier(0);
 
     // Single deterministic wait for ALL VMEM loads (Q, K, H).
-    asm volatile("s_waitcnt vmcnt(0)"
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile(""
                  : "+v"(q_lo_p), "+v"(q_hi_p), "+v"(k_lo_p), "+v"(k_hi_p) :: "memory");
 #pragma unroll
     for (int i = 0; i < kInitQuads; ++i) {
@@ -1057,9 +1061,10 @@ void fwd_decode_paged_vfirst_kernel(
     __builtin_amdgcn_sched_barrier(0);
 
     // Single deterministic wait for ALL VMEM loads (Q, K, H).
-    asm volatile("s_waitcnt vmcnt(0)"
-                 : "+v"(q_lo_p), "+v"(q_hi_p), "+v"(k_lo_p), "+v"(k_hi_p) :: "memory");
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     __builtin_amdgcn_sched_barrier(0);
+    asm volatile(""
+                 : "+v"(q_lo_p), "+v"(q_hi_p), "+v"(k_lo_p), "+v"(k_hi_p) :: "memory");
 #pragma unroll
     for (int i = 0; i < kInitQuads; ++i) {
         asm volatile("" : "+v"(h_reg[i].h0), "+v"(h_reg[i].h1) :: "memory");
@@ -1320,8 +1325,9 @@ __device__ __forceinline__ void fwd_decode_kfirst_f32_body(
     __builtin_amdgcn_sched_barrier(0);
 
     // Single deterministic wait for ALL VMEM loads (Q, K, V, H).
-    asm volatile("s_waitcnt vmcnt(0)" : "+v"(qw), "+v"(kw), "+v"(vw) :: "memory");
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     __builtin_amdgcn_sched_barrier(0);
+    asm volatile("" : "+v"(qw), "+v"(kw), "+v"(vw) :: "memory");
 #pragma unroll
     for (int r = 0; r < kRowsPerLane; ++r) {
         asm volatile("" : "+v"(h[r]) :: "memory");
@@ -1594,8 +1600,9 @@ __device__ __forceinline__ void fwd_decode_kfirst_bf16_body(
     __builtin_amdgcn_sched_barrier(0);
 
     // Single deterministic wait for ALL VMEM loads (Q, K, V, H).
-    asm volatile("s_waitcnt vmcnt(0)" : "+v"(qw), "+v"(kw), "+v"(vw) :: "memory");
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     __builtin_amdgcn_sched_barrier(0);
+    asm volatile("" : "+v"(qw), "+v"(kw), "+v"(vw) :: "memory");
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
         asm volatile("" : "+v"(u[r]) :: "memory");
@@ -1781,8 +1788,9 @@ __device__ __forceinline__ void fwd_decode_kfirst_f32_vg16_body(
     __builtin_amdgcn_sched_barrier(0);
 
     // Strict deterministic wait for Stage 0 (Q, K, V, h[0..15]: 19 loads!).
-    asm volatile("s_waitcnt vmcnt(0)" : "+v"(qw), "+v"(kw), "+v"(vw) :: "memory");
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     __builtin_amdgcn_sched_barrier(0);
+    asm volatile("" : "+v"(qw), "+v"(kw), "+v"(vw) :: "memory");
 #pragma unroll
     for (int r = 0; r < 16; ++r) {
         asm volatile("" : "+v"(h[r]) :: "memory");
@@ -2060,8 +2068,9 @@ __device__ __forceinline__ void fwd_decode_kfirst_bf16_vg8_body(
     const float beta = ab[1];
     __builtin_amdgcn_sched_barrier(0);
 
-    asm volatile("s_waitcnt vmcnt(0)" : "+v"(qw), "+v"(kw), "+v"(vw) :: "memory");
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     __builtin_amdgcn_sched_barrier(0);
+    asm volatile("" : "+v"(qw), "+v"(kw), "+v"(vw) :: "memory");
 #pragma unroll
     for (int r = 0; r < 16; ++r) {
         asm volatile("" : "+v"(u[r]) :: "memory");
